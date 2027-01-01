@@ -5,7 +5,11 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.os.Bundle;
 import android.provider.CallLog;
-import android.widget.ArrayAdapter;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -25,12 +29,28 @@ import java.util.Locale;
 public class MainActivity extends AppCompatActivity {
 
     private static final int REQ_CALL_LOG = 100;
+    private static final int ID_SYM = 1;
+    private static final int ID_NAME = 2;
+    private static final int ID_META = 3;
 
-    private ListView list;
     private TextView status;
-    private final List<String> rows = new ArrayList<>();
-    private ArrayAdapter<String> adapter;
+    private final List<Call> calls = new ArrayList<>();
+    private CallAdapter adapter;
     private int filter = -1;
+
+    private static class Call {
+        final String who;
+        final String when;
+        final long dur;
+        final int type;
+
+        Call(String who, String when, long dur, int type) {
+            this.who = who;
+            this.when = when;
+            this.dur = dur;
+            this.type = type;
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -41,7 +61,7 @@ public class MainActivity extends AppCompatActivity {
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setPadding(8, 8, 8, 8);
+        bar.setPadding(dp(8), dp(8), dp(8), dp(8));
 
         addFilterButton(bar, "الكل", -1);
         addFilterButton(bar, "صادرة", CallLog.Calls.OUTGOING_TYPE);
@@ -51,17 +71,22 @@ public class MainActivity extends AppCompatActivity {
         root.addView(bar);
 
         status = new TextView(this);
-        status.setPadding(24, 8, 24, 8);
+        status.setPadding(dp(16), dp(8), dp(16), dp(8));
         root.addView(status);
 
-        list = new ListView(this);
-        adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, rows);
+        ListView list = new ListView(this);
+        adapter = new CallAdapter();
         list.setAdapter(adapter);
+        list.setDivider(null);
         root.addView(list, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         setContentView(root);
         ensurePermission();
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density);
     }
 
     private void addFilterButton(LinearLayout bar, String label, int type) {
@@ -104,7 +129,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void loadCalls() {
-        rows.clear();
+        calls.clear();
         String[] projection = new String[]{
                 CallLog.Calls.NUMBER,
                 CallLog.Calls.CACHED_NAME,
@@ -124,16 +149,15 @@ public class MainActivity extends AppCompatActivity {
                 int nType = c.getColumnIndexOrThrow(CallLog.Calls.TYPE);
                 int nDate = c.getColumnIndexOrThrow(CallLog.Calls.DATE);
                 int nDur = c.getColumnIndexOrThrow(CallLog.Calls.DURATION);
-                while (c.moveToNext() && rows.size() < 300) {
+                while (c.moveToNext() && calls.size() < 300) {
                     String name = c.getString(nName);
                     String num = c.getString(nNum);
-                    int type = c.getInt(nType);
-                    long date = c.getLong(nDate);
-                    long dur = c.getLong(nDur);
                     String who = (name != null && !name.isEmpty())
                             ? name : (num == null ? "?" : num);
-                    rows.add(symbol(type) + "  " + who + "\n"
-                            + fmt.format(new Date(date)) + "  ·  " + dur + " ث");
+                    calls.add(new Call(who,
+                            fmt.format(new Date(c.getLong(nDate))),
+                            c.getLong(nDur),
+                            c.getInt(nType)));
                 }
             }
         } catch (SecurityException e) {
@@ -141,7 +165,7 @@ public class MainActivity extends AppCompatActivity {
             adapter.notifyDataSetChanged();
             return;
         }
-        status.setText(rows.size() + " مكالمة");
+        status.setText(calls.size() + " مكالمة");
         adapter.notifyDataSetChanged();
     }
 
@@ -159,6 +183,71 @@ public class MainActivity extends AppCompatActivity {
                 return "⊘";
             default:
                 return "·";
+        }
+    }
+
+    private class CallAdapter extends BaseAdapter {
+
+        @Override
+        public int getCount() {
+            return calls.size();
+        }
+
+        @Override
+        public Object getItem(int position) {
+            return calls.get(position);
+        }
+
+        @Override
+        public long getItemId(int position) {
+            return position;
+        }
+
+        @Override
+        public View getView(int position, View convertView, ViewGroup parent) {
+            LinearLayout row;
+            if (convertView == null) {
+                row = new LinearLayout(MainActivity.this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                row.setPadding(dp(16), dp(12), dp(16), dp(12));
+
+                TextView sym = new TextView(MainActivity.this);
+                sym.setId(ID_SYM);
+                sym.setWidth(dp(28));
+                sym.setGravity(Gravity.CENTER);
+                sym.setTextSize(16);
+                row.addView(sym);
+
+                LinearLayout col = new LinearLayout(MainActivity.this);
+                col.setOrientation(LinearLayout.VERTICAL);
+                col.setLayoutParams(new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                col.setPadding(dp(12), 0, 0, 0);
+
+                TextView name = new TextView(MainActivity.this);
+                name.setId(ID_NAME);
+                name.setTextSize(16);
+                name.setSingleLine(true);
+                name.setEllipsize(TextUtils.TruncateAt.END);
+
+                TextView meta = new TextView(MainActivity.this);
+                meta.setId(ID_META);
+                meta.setTextSize(12);
+                meta.setAlpha(0.6f);
+
+                col.addView(name);
+                col.addView(meta);
+                row.addView(col);
+            } else {
+                row = (LinearLayout) convertView;
+            }
+
+            Call c = calls.get(position);
+            ((TextView) row.findViewById(ID_SYM)).setText(symbol(c.type));
+            ((TextView) row.findViewById(ID_NAME)).setText(c.who);
+            ((TextView) row.findViewById(ID_META)).setText(c.when + "  ·  " + c.dur + " ث");
+            return row;
         }
     }
 }
