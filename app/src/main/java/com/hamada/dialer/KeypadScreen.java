@@ -58,9 +58,13 @@ public class KeypadScreen {
                 {"*", ""}, {"0", "+"}, {"#", ""}
         };
 
+        // The grid reads 1-2-3 from left to right even though the screen is RTL:
+        // each row is pinned to LTR so the digits are not mirrored, while the
+        // rest of the keypad (display card, bottom row) keeps the screen direction.
         for (int r = 0; r < 4; r++) {
             LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
             for (int c = 0; c < 3; c++) {
                 row.addView(keyCell(keys[r * 3 + c][0], keys[r * 3 + c][1]));
             }

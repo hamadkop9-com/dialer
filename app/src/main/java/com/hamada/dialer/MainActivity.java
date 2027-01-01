@@ -39,6 +39,7 @@ public class MainActivity extends AppCompatActivity {
     private View[] tabBars;
     private ImageView star;
     private int current = 0;
+    private boolean firstResume = true;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -99,6 +100,20 @@ public class MainActivity extends AppCompatActivity {
         show(0);
         askPerms();
         handleIntent(getIntent());
+        // Asks GitHub for a newer release on a background thread; any failure
+        // (offline, timeout, bad response) is silent and the app just carries on.
+        UpdateChecker.check(this);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // The call log refreshes itself: coming back to the app, or back from a
+        // call, re-reads it. There is no refresh button any more.
+        if (!firstResume && current == 0 && logScreen != null) {
+            logScreen.load();
+        }
+        firstResume = false;
     }
 
     @Override

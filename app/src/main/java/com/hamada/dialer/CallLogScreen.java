@@ -54,6 +54,7 @@ public class CallLogScreen {
     private static final int ID_NUMBER = 4;
     private static final int ID_DATE = 5;
     private static final int ID_TIME = 6;
+    private static final int ID_TYPE = 7;
 
     private final Context ctx;
     private final LinearLayout root;
@@ -113,7 +114,11 @@ public class CallLogScreen {
         countView.setTypeface(Typeface.DEFAULT_BOLD);
         countView.setLayoutParams(new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        countView.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        // Absolute RIGHT, not START: a line that starts with digits is an LTR
+        // paragraph, and a paragraph-relative START alignment pushed it to the
+        // left edge even inside an RTL layout.
+        countView.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        countView.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
 
         ImageView phoneIcon = new ImageView(ctx);
         phoneIcon.setImageDrawable(Glyphs.glow(Glyphs.CALL, Ui.NEON));
@@ -203,7 +208,8 @@ public class CallLogScreen {
         floatBar.setGravity(Gravity.CENTER_VERTICAL);
         floatBar.setPadding(Ui.dp(ctx, 6), Ui.dp(ctx, 6), Ui.dp(ctx, 6), Ui.dp(ctx, 6));
         floatBar.setBackground(Ui.glow(ctx, Ui.alpha(Ui.SURFACE, 0xF2), Ui.alpha(Ui.NEON, 0x66), 26, 1f));
-        floatBar.addView(floatButton(Glyphs.REFRESH, "تحديث", this::load));
+        // No refresh button: the log reloads itself in onResume (returning to the
+        // app, or coming back from a call). Search and more now split the width.
         floatBar.addView(floatButton(Glyphs.SEARCH, "بحث", this::toggleSearch));
         floatBar.addView(floatButton(Glyphs.MORE, "المزيد", this::showAbout));
 
@@ -422,6 +428,24 @@ public class CallLogScreen {
         }
     }
 
+    /** Caption under the name: the kind of call, in the row's own colour. */
+    private String typeLabel(int type) {
+        switch (type) {
+            case CallLog.Calls.OUTGOING_TYPE:
+                return "صادرة";
+            case CallLog.Calls.INCOMING_TYPE:
+                return "واردة";
+            case CallLog.Calls.MISSED_TYPE:
+            case CallLog.Calls.REJECTED_TYPE:
+            case CallLog.Calls.BLOCKED_TYPE:
+                return "فائتة";
+            case CallLog.Calls.VOICEMAIL_TYPE:
+                return "بريد صوتي";
+            default:
+                return "واردة";
+        }
+    }
+
     private String glyphFor(int type) {
         switch (type) {
             case CallLog.Calls.MISSED_TYPE:
@@ -487,7 +511,7 @@ public class CallLogScreen {
                 card = new LinearLayout(ctx);
                 card.setOrientation(LinearLayout.HORIZONTAL);
                 card.setGravity(Gravity.CENTER_VERTICAL);
-                card.setMinimumHeight(Ui.dp(ctx, 74));
+                card.setMinimumHeight(Ui.dp(ctx, 80));
                 LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -520,7 +544,13 @@ public class CallLogScreen {
                 name.setTextColor(Ui.TEXT);
                 name.setSingleLine(true);
                 name.setEllipsize(TextUtils.TruncateAt.END);
-                name.setGravity(Gravity.START);
+                // Absolute right alignment plus view-start text alignment. A Latin
+                // name ("Umm Youssef") is an LTR paragraph, and the old START
+                // gravity resolved to a paragraph-relative alignment, which pushed
+                // it to the left edge. Now every name ends on the same right column.
+                name.setGravity(Gravity.RIGHT);
+                name.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+                name.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG);
                 name.setLayoutParams(new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -531,13 +561,31 @@ public class CallLogScreen {
                 number.setTextColor(Ui.DIM);
                 number.setSingleLine(true);
                 number.setEllipsize(TextUtils.TruncateAt.END);
-                number.setGravity(Gravity.START);
+                number.setGravity(Gravity.RIGHT);
+                number.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+                number.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG);
                 number.setLayoutParams(new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                // Small caption under the name/number with the kind of call, in the
+                // same colour as the row (cyan outgoing, green incoming, red missed).
+                TextView type = new TextView(ctx);
+                type.setId(ID_TYPE);
+                type.setTextSize(11);
+                type.setTextColor(Ui.DIM);
+                type.setSingleLine(true);
+                type.setGravity(Gravity.RIGHT);
+                type.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+                type.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG);
+                type.setPadding(0, Ui.dp(ctx, 2), 0, 0);
+                type.setLayoutParams(new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT));
 
                 texts.addView(name);
                 texts.addView(number);
+                texts.addView(type);
                 card.addView(texts);
 
                 LinearLayout stamp = new LinearLayout(ctx);
@@ -595,6 +643,10 @@ public class CallLogScreen {
                 number.setVisibility(View.GONE);
             }
             name.setTextColor(Ui.TEXT);
+
+            TextView type = card.findViewById(ID_TYPE);
+            type.setText(typeLabel(r.type));
+            type.setTextColor(color);
 
             ((TextView) card.findViewById(ID_DATE)).setText(r.date);
             ((TextView) card.findViewById(ID_TIME)).setText(r.time);
