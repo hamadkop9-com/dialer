@@ -2,6 +2,29 @@ plugins {
     id 'com.android.application'
 }
 
+// Release signing is optional. It is switched on only when the environment
+// carries a keystore plus its passwords (a local shell that exports them, or
+// the CI job that decodes the KEYSTORE_BASE64 secret). Without them nothing
+// here is applied, so a plain build keeps working exactly as before.
+def env = System.getenv()
+def keyStorePath = env['KEYSTORE_FILE']
+def keyStoreBase64 = env['KEYSTORE_BASE64']
+def storePass = env['KEYSTORE_PASSWORD']
+def aliasName = env['KEY_ALIAS']
+def keyPass = env['KEY_PASSWORD']
+
+def signingKeyStore = null
+if (keyStorePath) {
+    signingKeyStore = file(keyStorePath)
+} else if (keyStoreBase64) {
+    // Written outside the project so a keystore can never land in the repo.
+    def decoded = new File(System.getProperty('java.io.tmpdir'), 'dialer-release.keystore')
+    decoded.bytes = keyStoreBase64.decodeBase64()
+    signingKeyStore = decoded
+}
+def canSignRelease = signingKeyStore != null && signingKeyStore.exists()
+        && storePass && aliasName && keyPass
+
 android {
     namespace 'com.hamada.dialer'
     compileSdk 34
@@ -14,9 +37,23 @@ android {
         versionName "1.1"
     }
 
+    signingConfigs {
+        if (canSignRelease) {
+            release {
+                storeFile signingKeyStore
+                storePassword storePass
+                keyAlias aliasName
+                keyPassword keyPass
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
+            if (canSignRelease) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 
