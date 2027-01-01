@@ -139,18 +139,7 @@ public class FavoritesScreen {
     }
 
     private void call(String number) {
-        if (TextUtils.isEmpty(number)) {
-            return;
-        }
-        boolean canCall = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CALL_PHONE)
-                == PackageManager.PERMISSION_GRANTED;
-        try {
-            Intent i = new Intent(canCall ? Intent.ACTION_CALL : Intent.ACTION_DIAL,
-                    Uri.parse("tel:" + Uri.encode(number)));
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(i);
-        } catch (Exception ignored) {
-        }
+        Calls.place(ctx, number);
     }
 
     private class FavAdapter extends BaseAdapter {

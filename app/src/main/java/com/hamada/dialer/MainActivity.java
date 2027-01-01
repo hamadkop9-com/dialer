@@ -56,6 +56,7 @@ public class MainActivity extends AppCompatActivity {
     private FrameLayout content;
     private HomeScreen home;
     private ContactDetailScreen details;
+    private UpdateDiagScreen diag;
     private CallLogScreen logScreen;
     private KeypadScreen keypad;
     private ContactsScreen contacts;
@@ -127,7 +128,10 @@ public class MainActivity extends AppCompatActivity {
         });
         details = new ContactDetailScreen(this, () -> {
         });
-        logScreen = new CallLogScreen(this, this::requestDefault, this::openDetails);
+        diag = new UpdateDiagScreen(this, () -> {
+        });
+        logScreen = new CallLogScreen(this, this::requestDefault, this::openDiagnostics,
+                this::openDetails);
         keypad = new KeypadScreen(this);
         contacts = new ContactsScreen(this);
         favourites = new FavoritesScreen(this);
@@ -289,6 +293,9 @@ public class MainActivity extends AppCompatActivity {
         if (details != null && details.isShowing()) {
             details.hide();
         }
+        if (diag != null && diag.isShowing()) {
+            diag.hide();
+        }
         content.removeAllViews();
         View v;
         if (index == 0) {
@@ -353,15 +360,21 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void dial(String number) {
-        boolean canCall = ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE)
-                == PackageManager.PERMISSION_GRANTED;
-        try {
-            Intent i = new Intent(canCall ? Intent.ACTION_CALL : Intent.ACTION_DIAL,
-                    Uri.parse("tel:" + Uri.encode(number)));
-            startActivity(i);
-        } catch (Exception ignored) {
+    /** Opens the update diagnostic screen over the current tab. */
+    private void openDiagnostics() {
+        if (diag == null) {
+            return;
         }
+        diag.show();
+        if (diag.getView().getParent() == null) {
+            content.addView(diag.getView(), new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT));
+        }
+    }
+
+    private void dial(String number) {
+        Calls.place(this, number);
     }
 
     private void askPerms() {
@@ -436,6 +449,10 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onBackPressed() {
         // The details screen closes back to the tab it was opened from.
+        if (diag != null && diag.isShowing()) {
+            diag.hide();
+            return;
+        }
         if (details != null && details.isShowing()) {
             details.hide();
             return;

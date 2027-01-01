@@ -50,10 +50,8 @@ public class ContactsScreen {
         list.setOnItemClickListener((parent, view, position, id) -> {
             String number = rows.get(position)[1];
             if (number != null && !number.isEmpty()) {
-                Intent i = new Intent(Intent.ACTION_DIAL,
-                        Uri.parse("tel:" + Uri.encode(number)));
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(i);
+                Fx.tick();
+                Calls.place(ctx, number);
             }
         });
         // Long press: star or unstar, the same list the favourites tab shows.

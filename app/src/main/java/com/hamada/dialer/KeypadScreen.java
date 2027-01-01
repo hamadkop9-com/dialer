@@ -575,16 +575,9 @@ public class KeypadScreen {
     }
 
     private void dial(String number, String action) {
-        if (Intent.ACTION_CALL.equals(action) && placeOnSelectedAccount(number)) {
-            return;
-        }
-        try {
-            Intent i = new Intent(action, Uri.parse("tel:" + Uri.encode(number)));
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(i);
-        } catch (Exception e) {
-            hint.setText("مش قادر أطلب: " + e.getMessage());
-        }
+        // Exactly the same call path as every other screen.
+        Calls.setChosenAccount(selectedHandle());
+        Calls.place(ctx, number);
     }
 
     // ---- helpers ------------------------------------------------------------
@@ -641,6 +634,7 @@ public class KeypadScreen {
             chip.setLayoutParams(lp);
             chip.setOnClickListener(v -> {
                 selectedAccount = index;
+                Calls.setChosenAccount(selectedHandle());
                 Fx.tick();
                 paintSims();
             });

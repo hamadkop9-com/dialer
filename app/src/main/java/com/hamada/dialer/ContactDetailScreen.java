@@ -324,18 +324,7 @@ public class ContactDetailScreen {
     }
 
     private void dial(String target) {
-        if (TextUtils.isEmpty(target)) {
-            return;
-        }
-        boolean canCall = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CALL_PHONE)
-                == PackageManager.PERMISSION_GRANTED;
-        try {
-            Intent i = new Intent(canCall ? Intent.ACTION_CALL : Intent.ACTION_DIAL,
-                    Uri.parse("tel:" + Uri.encode(target)));
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(i);
-        } catch (Exception ignored) {
-        }
+        Calls.place(ctx, target);
     }
 
     private void message(String target) {

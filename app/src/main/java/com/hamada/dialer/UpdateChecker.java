@@ -19,39 +19,43 @@ import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /**
  * Forced update check.
  *
- * The fast path asks GitHub for the /releases/latest page without following the
- * redirect and reads the tag out of the Location header. That is a couple of
- * hundred bytes with no JSON to parse, so the answer arrives in well under a
- * second. If the header is missing, the JSON API is used as a fallback.
+ * Three independent sources, tried in order: the /releases/latest redirect on
+ * github.com, the public JSON API, and the releases feed on github.com (which
+ * still answers when api.github.com is blocked). Everything runs on a worker
+ * thread with short timeouts and a ten minute cache.
  *
- * Everything runs on a worker thread with short timeouts, the result is cached
- * for ten minutes, and every failure is swallowed so the app never waits on it.
+ * Every attempt is recorded in a {@link Report} that is stored in
+ * SharedPreferences, so the «تشخيص التحديث» screen can show exactly what
+ * happened without adb.
  */
 final class UpdateChecker {
 
-    private static final String LATEST_PAGE =
+    static final String LATEST_PAGE =
             "https://github.com/hamadkop9-com/dialer/releases/latest";
-    private static final String API =
+    static final String API =
             "https://api.github.com/repos/hamadkop9-com/dialer/releases/latest";
-    private static final String FEED =
+    static final String FEED =
             "https://github.com/hamadkop9-com/dialer/releases.atom";
-    private static final String DOWNLOAD_BASE =
+    static final String DOWNLOAD_BASE =
             "https://github.com/hamadkop9-com/dialer/releases/download/";
-    private static final String APK_NAME = "app-release.apk";
+    static final String APK_NAME = "app-release.apk";
 
-    private static final int CONNECT_TIMEOUT_MS = 3000;
-    private static final int READ_TIMEOUT_MS = 4000;
+    static final int CONNECT_TIMEOUT_MS = 3000;
+    static final int READ_TIMEOUT_MS = 4000;
     private static final long MIN_GAP_MS = 10 * 60 * 1000L;
 
     private static final String PREFS = "dialer_update";
     private static final String KEY_TIME = "last_check";
     private static final String KEY_VERSION = "pending_version";
     private static final String KEY_URL = "pending_url";
+    private static final String KEY_REPORT = "diag_report";
 
     private static final String TAG = "UpdateChecker";
 
@@ -63,6 +67,125 @@ final class UpdateChecker {
 
     private UpdateChecker() {
     }
+
+    // ---- one attempt --------------------------------------------------------
+
+    /** One network attempt, with everything the diagnostic screen shows. */
+    static final class Probe {
+        final String source;
+        final String url;
+        int code = -1;
+        long millis = 0;
+        String tag = "";
+        String detail = "";
+        String error = "";
+        String apkUrl = "";
+
+        Probe(String source, String url) {
+            this.source = source;
+            this.url = url;
+        }
+
+        boolean ok() {
+            return error.isEmpty() && tag != null && !tag.isEmpty();
+        }
+
+        /** The download link this source pointed at, when it carries one. */
+        String downloadUrl() {
+            return apkUrl == null ? "" : apkUrl;
+        }
+
+        JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("source", source);
+                o.put("url", url);
+                o.put("code", code);
+                o.put("millis", millis);
+                o.put("tag", tag == null ? "" : tag);
+                o.put("detail", detail == null ? "" : detail);
+                o.put("error", error == null ? "" : error);
+                o.put("apkUrl", apkUrl == null ? "" : apkUrl);
+            } catch (Exception ignored) {
+            }
+            return o;
+        }
+
+        static Probe fromJson(JSONObject o) {
+            Probe p = new Probe(o.optString("source", ""), o.optString("url", ""));
+            p.code = o.optInt("code", -1);
+            p.millis = o.optLong("millis", 0);
+            p.tag = o.optString("tag", "");
+            p.detail = o.optString("detail", "");
+            p.error = o.optString("error", "");
+            p.apkUrl = o.optString("apkUrl", "");
+            return p;
+        }
+    }
+
+    /** The whole answer of one check: every attempt plus the decision. */
+    static final class Report {
+        String installedName = "";
+        int installedCode = 0;
+        long at = 0;
+        String latest = "";
+        String downloadUrl = "";
+        /** "update", "none" or "failed". */
+        String decision = "failed";
+        String error = "";
+        final List<Probe> probes = new ArrayList<>();
+
+        String toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("installedName", installedName);
+                o.put("installedCode", installedCode);
+                o.put("at", at);
+                o.put("latest", latest);
+                o.put("downloadUrl", downloadUrl);
+                o.put("decision", decision);
+                o.put("error", error);
+                JSONArray arr = new JSONArray();
+                for (Probe p : probes) {
+                    arr.put(p.toJson());
+                }
+                o.put("probes", arr);
+            } catch (Exception ignored) {
+            }
+            return o.toString();
+        }
+
+        static Report fromJson(String json) {
+            if (TextUtils.isEmpty(json)) {
+                return null;
+            }
+            try {
+                JSONObject o = new JSONObject(json);
+                Report r = new Report();
+                r.installedName = o.optString("installedName", "");
+                r.installedCode = o.optInt("installedCode", 0);
+                r.at = o.optLong("at", 0);
+                r.latest = o.optString("latest", "");
+                r.downloadUrl = o.optString("downloadUrl", "");
+                r.decision = o.optString("decision", "failed");
+                r.error = o.optString("error", "");
+                JSONArray arr = o.optJSONArray("probes");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject p = arr.optJSONObject(i);
+                        if (p != null) {
+                            r.probes.add(Probe.fromJson(p));
+                        }
+                    }
+                }
+                return r;
+            } catch (Exception e) {
+                return null;
+            }
+        }
+    }
+
+    // ---- the check ----------------------------------------------------------
 
     static void check(final Activity activity) {
         if (activity == null) {
@@ -88,102 +211,241 @@ final class UpdateChecker {
         }
         running = true;
 
+        final Context app = activity.getApplicationContext();
         final String installed = installedVersion(activity);
+        final int installedCode = installedCode(activity);
         userAgent = "Dialer-Android/" + (TextUtils.isEmpty(installed) ? "?" : installed);
-        Log.d(TAG, "check start, installed=" + installed);
-        Thread worker = new Thread(() -> {
-            String version = null;
-            String downloadUrl = null;
-            boolean answered = false;
-            try {
-                version = tagFromRedirect();
-                Log.d(TAG, "redirect probe -> " + version);
-                if (version != null) {
-                    answered = true;
-                    downloadUrl = DOWNLOAD_BASE + version + "/" + APK_NAME;
-                }
-            } catch (Throwable t) {
-                // no network: fall through to the API attempt
-                Log.d(TAG, "redirect probe failed: " + t);
-            }
-            if (version == null) {
-                try {
-                    String[] api = fetchFromApi();
-                    if (api != null) {
-                        version = api[0];
-                        downloadUrl = api[1];
-                        answered = true;
-                    }
-                    Log.d(TAG, "api probe -> " + version);
-                } catch (Throwable t) {
-                    Log.d(TAG, "api probe failed: " + t);
-                }
-            }
-            if (version == null) {
-                try {
-                    version = tagFromAtom();
-                    Log.d(TAG, "feed probe -> " + version);
-                    if (version != null) {
-                        answered = true;
-                        downloadUrl = DOWNLOAD_BASE + version + "/" + APK_NAME;
-                    }
-                } catch (Throwable t) {
-                    // still nothing: stay quiet and try again on the next resume
-                    Log.d(TAG, "feed probe failed: " + t);
-                }
-            }
+        Log.d(TAG, "check start, installed=" + installed + " (" + installedCode + ")");
 
-            final String foundVersion = version;
-            final String foundUrl = downloadUrl;
-            final boolean newer = version != null
-                    && compareVersions(version, installed) > 0;
-            Log.d(TAG, "found=" + version + " installed=" + installed
-                    + " newer=" + newer + " answered=" + answered);
+        Thread worker = new Thread(() -> {
+            // The fast path stops at the first source that answers; the
+            // diagnostic screen asks for all three.
+            Report report = diagnoseBlocking(app, installed, installedCode, false);
+            saveReport(app, report);
+
+            boolean answered = !"failed".equals(report.decision);
+            boolean newer = "update".equals(report.decision);
+            Log.d(TAG, "found=" + report.latest + " installed=" + installed
+                    + " decision=" + report.decision + " answered=" + answered);
 
             SharedPreferences.Editor editor = prefs.edit();
             if (answered) {
                 editor.putLong(KEY_TIME, System.currentTimeMillis());
-                editor.putString(KEY_VERSION, newer ? version : "");
-                editor.putString(KEY_URL, newer ? downloadUrl : "");
+                editor.putString(KEY_VERSION, newer ? report.latest : "");
+                editor.putString(KEY_URL, newer ? report.downloadUrl : "");
             }
             editor.apply();
             running = false;
 
             if (newer) {
-                activity.runOnUiThread(() ->
-                        show(activity, foundVersion, foundUrl));
+                final String version = report.latest;
+                final String url = report.downloadUrl;
+                activity.runOnUiThread(() -> show(activity, version, url));
             }
         }, "update-check");
         worker.setDaemon(true);
         worker.start();
     }
 
-    // ---- network ------------------------------------------------------------
+    /** Runs every probe off the main thread and hands the report back there. */
+    static void diagnoseAsync(final Context context, final Runnable onDone) {
+        final Context app = context.getApplicationContext();
+        final String installed = installedVersion(app);
+        final int installedCode = installedCode(app);
+        userAgent = "Dialer-Android/" + (TextUtils.isEmpty(installed) ? "?" : installed);
+        Thread worker = new Thread(() -> {
+            Report report = diagnoseBlocking(app, installed, installedCode, true);
+            saveReport(app, report);
+            if (onDone != null) {
+                new android.os.Handler(Looper.getMainLooper()).post(onDone);
+            }
+        }, "update-diagnose");
+        worker.setDaemon(true);
+        worker.start();
+    }
 
     /**
-     * Asks for /releases/latest without following the redirect and pulls the tag
-     * out of Location, e.g. .../releases/tag/v1.8 → "v1.8".
+     * Every source, in order. With {@code all} false it stops at the first
+     * answer (the normal check); with {@code all} true it always asks all three,
+     * which is what the diagnostic screen shows. Never call on the main thread.
      */
-    private static String tagFromRedirect() throws Exception {
+    static Report diagnoseBlocking(Context context, String installedName,
+                                   int installedCode, boolean all) {
+        Report r = new Report();
+        r.installedName = installedName == null ? "" : installedName;
+        r.installedCode = installedCode;
+        r.at = System.currentTimeMillis();
+
+        String tag = null;
+        String url = null;
+
+        Probe redirect = probeRedirect();
+        r.probes.add(redirect);
+        if (redirect.ok()) {
+            tag = redirect.tag;
+            url = DOWNLOAD_BASE + tag + "/" + APK_NAME;
+        }
+
+        if (tag == null || all) {
+            Probe api = probeApi();
+            r.probes.add(api);
+            if (tag == null && api.ok()) {
+                tag = api.tag;
+                url = api.downloadUrl();
+            }
+        }
+
+        if (tag == null || all) {
+            Probe feed = probeFeed();
+            r.probes.add(feed);
+            if (tag == null && feed.ok()) {
+                tag = feed.tag;
+                url = DOWNLOAD_BASE + tag + "/" + APK_NAME;
+            }
+        }
+
+        r.latest = tag == null ? "" : tag;
+        r.downloadUrl = url == null ? "" : url;
+        if (tag == null) {
+            r.decision = "failed";
+            for (Probe p : r.probes) {
+                if (!p.error.isEmpty()) {
+                    r.error = p.source + ": " + p.error;
+                }
+            }
+        } else if (compareVersions(tag, r.installedName) > 0) {
+            r.decision = "update";
+        } else {
+            r.decision = "none";
+        }
+        Log.d(TAG, "diagnose: " + r.probes.size() + " probes, latest=" + r.latest
+                + " decision=" + r.decision);
+        return r;
+    }
+
+    // ---- probes -------------------------------------------------------------
+
+    private static final class Http {
+        int code = -1;
+        String body = "";
+        String location = null;
+        String error = "";
+        long millis = 0;
+    }
+
+    private static Http get(String url, boolean follow, String accept) {
+        Http h = new Http();
+        long started = System.currentTimeMillis();
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(LATEST_PAGE).openConnection();
+            conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setInstanceFollowRedirects(false);
+            conn.setInstanceFollowRedirects(follow);
             conn.setRequestMethod("GET");
             conn.setRequestProperty("User-Agent", userAgent);
-            int code = conn.getResponseCode();
-            if (code < 300 || code >= 400) {
-                return null;
+            if (accept != null) {
+                conn.setRequestProperty("Accept", accept);
             }
-            return tagFromLocation(conn.getHeaderField("Location"));
+            h.code = conn.getResponseCode();
+            h.location = conn.getHeaderField("Location");
+            if (h.code == HttpURLConnection.HTTP_OK) {
+                StringBuilder body = new StringBuilder();
+                try (BufferedReader in = new BufferedReader(new InputStreamReader(
+                        conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = in.readLine()) != null) {
+                        body.append(line).append('\n');
+                    }
+                }
+                h.body = body.toString();
+            }
+        } catch (Throwable t) {
+            // Kept as text, not swallowed: this is what the diagnostic shows.
+            h.error = t.getClass().getSimpleName() + ": " + t.getMessage();
         } finally {
             if (conn != null) {
                 conn.disconnect();
             }
+            h.millis = System.currentTimeMillis() - started;
         }
+        return h;
     }
+
+    /** github.com /releases/latest, read from the Location header. */
+    static Probe probeRedirect() {
+        Probe p = new Probe("redirect", LATEST_PAGE);
+        Http h = get(LATEST_PAGE, false, null);
+        p.code = h.code;
+        p.millis = h.millis;
+        p.error = h.error;
+        p.detail = h.location == null ? "" : h.location;
+        p.tag = tagFromLocation(h.location);
+        return p;
+    }
+
+    /** The public JSON API. */
+    static Probe probeApi() {
+        Probe p = new Probe("api", API);
+        Http h = get(API, true, "application/vnd.github+json");
+        p.code = h.code;
+        p.millis = h.millis;
+        p.error = h.error;
+        if (h.code != HttpURLConnection.HTTP_OK) {
+            p.detail = h.code > 0 ? "HTTP " + h.code : "";
+            return p;
+        }
+        try {
+            JSONObject json = new JSONObject(h.body);
+            String tag = normalize(json.optString("tag_name", ""));
+            p.tag = tag;
+            p.detail = "tag_name=" + tag;
+            String apkUrl = null;
+            JSONArray assets = json.optJSONArray("assets");
+            if (assets != null) {
+                for (int i = 0; i < assets.length(); i++) {
+                    JSONObject asset = assets.optJSONObject(i);
+                    if (asset == null) {
+                        continue;
+                    }
+                    String name = asset.optString("name", "");
+                    String url = asset.optString("browser_download_url", "");
+                    if (url.isEmpty() || !name.toLowerCase(Locale.ROOT).endsWith(".apk")) {
+                        continue;
+                    }
+                    if (apkUrl == null || APK_NAME.equalsIgnoreCase(name)) {
+                        apkUrl = url;
+                    }
+                }
+            }
+            if (apkUrl == null || apkUrl.isEmpty()) {
+                apkUrl = json.optString("html_url", "");
+            }
+            p.apkUrl = apkUrl == null ? "" : apkUrl;
+        } catch (Exception e) {
+            p.error = e.getClass().getSimpleName() + ": " + e.getMessage();
+        }
+        return p;
+    }
+
+    /** The releases feed on github.com: plain XML, no API, no token. */
+    static Probe probeFeed() {
+        Probe p = new Probe("feed", FEED);
+        Http h = get(FEED, true, null);
+        p.code = h.code;
+        p.millis = h.millis;
+        p.error = h.error;
+        if (h.code != HttpURLConnection.HTTP_OK) {
+            p.detail = h.code > 0 ? "HTTP " + h.code : "";
+            return p;
+        }
+        String tag = tagFromAtom(h.body);
+        p.tag = tag == null ? "" : tag;
+        p.detail = p.tag.isEmpty() ? "مفيش tag في الـ feed" : "tag=" + p.tag;
+        return p;
+    }
+
+    // ---- parsing ------------------------------------------------------------
 
     private static String tagFromLocation(String location) {
         if (location == null) {
@@ -210,124 +472,62 @@ final class UpdateChecker {
         return tag.isEmpty() ? null : tag;
     }
 
-    /** {version, apkUrl} from the JSON API, or null. */
-    private static String[] fetchFromApi() throws Exception {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(API).openConnection();
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("User-Agent", userAgent);
-            conn.setRequestProperty("Accept", "application/vnd.github+json");
-            if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
-                return null;
-            }
-            StringBuilder body = new StringBuilder();
-            try (BufferedReader in = new BufferedReader(new InputStreamReader(
-                    conn.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = in.readLine()) != null) {
-                    body.append(line);
-                }
-            }
-            JSONObject json = new JSONObject(body.toString());
-            String version = normalize(json.optString("tag_name", ""));
-            if (version.isEmpty()) {
-                return null;
-            }
-            String apkUrl = null;
-            JSONArray assets = json.optJSONArray("assets");
-            if (assets != null) {
-                for (int i = 0; i < assets.length(); i++) {
-                    JSONObject asset = assets.optJSONObject(i);
-                    if (asset == null) {
-                        continue;
-                    }
-                    String name = asset.optString("name", "");
-                    String url = asset.optString("browser_download_url", "");
-                    if (url.isEmpty() || !name.toLowerCase(Locale.ROOT).endsWith(".apk")) {
-                        continue;
-                    }
-                    if (apkUrl == null || APK_NAME.equalsIgnoreCase(name)) {
-                        apkUrl = url;
-                    }
-                }
-            }
-            if (apkUrl == null || apkUrl.isEmpty()) {
-                apkUrl = json.optString("html_url", "");
-            }
-            if (apkUrl.isEmpty()) {
-                return null;
-            }
-            return new String[]{version, apkUrl};
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
-            }
-        }
-    }
-
     /**
-     * Last resort: the public releases feed on github.com. It is plain XML, it
-     * needs no API token and it is served from the same host as the download, so
-     * it still answers on networks where api.github.com is blocked.
+     * The newest release is the first entry of the feed; its id ends with the
+     * tag (tag:github.com,2008:Repository/1518652255/v2.0).
      */
-    private static String tagFromAtom() throws Exception {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(FEED).openConnection();
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("User-Agent", userAgent);
-            if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
-                return null;
-            }
-            StringBuilder body = new StringBuilder();
-            try (BufferedReader in = new BufferedReader(new InputStreamReader(
-                    conn.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = in.readLine()) != null) {
-                    body.append(line).append('\n');
-                }
-            }
-            // The newest release is the first <entry>; its <id> ends with the tag
-            // (tag:github.com,2008:Repository/<id>/v2.0).
-            int entry = body.indexOf("<entry>");
-            if (entry < 0) {
-                return null;
-            }
-            String first = body.substring(entry);
-            int idStart = first.indexOf("<id>");
-            if (idStart >= 0) {
-                int idEnd = first.indexOf("</id>", idStart);
-                if (idEnd > idStart) {
-                    String id = first.substring(idStart + 4, idEnd).trim();
-                    int slash = id.lastIndexOf('/');
-                    if (slash >= 0 && slash + 1 < id.length()) {
-                        String tag = normalize(id.substring(slash + 1));
-                        if (!tag.isEmpty()) {
-                            return tag;
-                        }
-                    }
-                }
-            }
-            int titleStart = first.indexOf("<title>");
-            if (titleStart >= 0) {
-                int titleEnd = first.indexOf("</title>", titleStart);
-                if (titleEnd > titleStart) {
-                    String tag = normalize(first.substring(titleStart + 7, titleEnd));
+    static String tagFromAtom(String body) {
+        if (body == null || body.isEmpty()) {
+            return null;
+        }
+        int entry = body.indexOf("<entry>");
+        if (entry < 0) {
+            return null;
+        }
+        String first = body.substring(entry);
+        int idStart = first.indexOf("<id>");
+        if (idStart >= 0) {
+            int idEnd = first.indexOf("</id>", idStart);
+            if (idEnd > idStart) {
+                String id = first.substring(idStart + 4, idEnd).trim();
+                int slash = id.lastIndexOf('/');
+                if (slash >= 0 && slash + 1 < id.length()) {
+                    String tag = normalize(id.substring(slash + 1));
                     if (!tag.isEmpty()) {
                         return tag;
                     }
                 }
             }
-            return null;
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
+        }
+        int titleStart = first.indexOf("<title>");
+        if (titleStart >= 0) {
+            int titleEnd = first.indexOf("</title>", titleStart);
+            if (titleEnd > titleStart) {
+                String tag = normalize(first.substring(titleStart + 7, titleEnd));
+                if (!tag.isEmpty()) {
+                    return tag;
+                }
             }
+        }
+        return null;
+    }
+
+    // ---- stored report ------------------------------------------------------
+
+    static void saveReport(Context context, Report report) {
+        try {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit().putString(KEY_REPORT, report.toJson()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    static Report lastReport(Context context) {
+        try {
+            return Report.fromJson(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString(KEY_REPORT, ""));
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -385,13 +585,22 @@ final class UpdateChecker {
 
     // ---- versions -----------------------------------------------------------
 
-    private static String installedVersion(Activity activity) {
+    private static String installedVersion(Context context) {
         try {
-            String v = activity.getPackageManager()
-                    .getPackageInfo(activity.getPackageName(), 0).versionName;
+            String v = context.getPackageManager()
+                    .getPackageInfo(context.getPackageName(), 0).versionName;
             return v == null ? "" : v;
         } catch (Exception e) {
             return "";
+        }
+    }
+
+    private static int installedCode(Context context) {
+        try {
+            return context.getPackageManager()
+                    .getPackageInfo(context.getPackageName(), 0).versionCode;
+        } catch (Exception e) {
+            return 0;
         }
     }
 
@@ -406,7 +615,7 @@ final class UpdateChecker {
         return v.trim();
     }
 
-    private static int compareVersions(String a, String b) {
+    static int compareVersions(String a, String b) {
         int[] x = parts(a);
         int[] y = parts(b);
         int n = Math.max(x.length, y.length);

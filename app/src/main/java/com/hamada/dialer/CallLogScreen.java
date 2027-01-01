@@ -68,6 +68,7 @@ public class CallLogScreen {
     private final Map<Integer, Drawable> rings = new HashMap<>();
     private final RowAdapter adapter;
     private final Runnable onRequestDefault;
+    private final Runnable onDiagnostics;
     private final Opener opener;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final CallLogStore.Listener storeListener = rows -> applyFilter();
@@ -75,9 +76,11 @@ public class CallLogScreen {
     private String query = "";
     private int renderedVersion = -1;
 
-    public CallLogScreen(Context ctx, Runnable onRequestDefault, Opener opener) {
+    public CallLogScreen(Context ctx, Runnable onRequestDefault, Runnable onDiagnostics,
+                         Opener opener) {
         this.ctx = ctx;
         this.onRequestDefault = onRequestDefault;
+        this.onDiagnostics = onDiagnostics;
         this.opener = opener;
         root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -301,6 +304,7 @@ public class CallLogScreen {
                 "تصدير سجل المكالمات (CSV)",
                 "الأرقام المحظورة",
                 "تعيين كتطبيق افتراضي",
+                "تشخيص التحديث",
                 "عن التطبيق"
         };
         new AlertDialog.Builder(ctx)
@@ -313,6 +317,10 @@ public class CallLogScreen {
                     } else if (which == 2) {
                         if (onRequestDefault != null) {
                             onRequestDefault.run();
+                        }
+                    } else if (which == 3) {
+                        if (onDiagnostics != null) {
+                            onDiagnostics.run();
                         }
                     } else {
                         showAbout();
@@ -385,15 +393,7 @@ public class CallLogScreen {
     }
 
     private void dial(String number) {
-        boolean canCall = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CALL_PHONE)
-                == PackageManager.PERMISSION_GRANTED;
-        try {
-            Intent i = new Intent(canCall ? Intent.ACTION_CALL : Intent.ACTION_DIAL,
-                    Uri.parse("tel:" + Uri.encode(number)));
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(i);
-        } catch (Exception ignored) {
-        }
+        Calls.place(ctx, number);
     }
 
     private void toast(String text) {
