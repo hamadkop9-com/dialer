@@ -1,6 +1,9 @@
 package com.hamada.dialer;
 
 import android.content.Context;
+import android.media.AudioManager;
+import android.media.RingtoneManager;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
@@ -64,7 +67,7 @@ public class UpdateDiagScreen {
             hide();
         });
 
-        TextView title = Ui.label(ctx, "تشخيص التحديث", 16, Ui.TEXT);
+        TextView title = Ui.label(ctx, "تشخيص", 16, Ui.TEXT);
         title.setGravity(Gravity.RIGHT);
         title.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
         title.setLayoutParams(new LinearLayout.LayoutParams(
@@ -132,6 +135,7 @@ public class UpdateDiagScreen {
         UpdateChecker.Report report = UpdateChecker.lastReport(ctx);
 
         column.addView(installedCard(report));
+        column.addView(ringerCard());
 
         TextView action = Ui.label(ctx, checking ? "بيفحص..." : "افحص دلوقتي", 14,
                 checking ? Ui.DIM : Ui.GREEN);
@@ -206,6 +210,75 @@ public class UpdateDiagScreen {
             card.addView(raw);
         }
         return card;
+    }
+
+    /**
+     * The ringtone the app will play for an incoming call, and the state of the
+     * ring stream right now: a silent phone or a zero ring volume is the first
+     * thing to rule out when a call does not ring.
+     */
+    private View ringerCard() {
+        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        int mode = am == null ? -1 : am.getRingerMode();
+        int volume = am == null ? -1 : am.getStreamVolume(AudioManager.STREAM_RING);
+        int max = am == null ? -1 : am.getStreamMaxVolume(AudioManager.STREAM_RING);
+
+        String modeText;
+        if (mode == AudioManager.RINGER_MODE_SILENT) {
+            modeText = "صامت — مفيش رن ولا اهتزاز";
+        } else if (mode == AudioManager.RINGER_MODE_VIBRATE) {
+            modeText = "اهتزاز بس — مفيش صوت";
+        } else if (mode == AudioManager.RINGER_MODE_NORMAL) {
+            modeText = "عادي";
+        } else {
+            modeText = "؟";
+        }
+
+        int color = (mode == AudioManager.RINGER_MODE_NORMAL && volume > 0)
+                ? Ui.GREEN : Ui.RED;
+        LinearLayout card = card(color);
+
+        TextView title = Ui.label(ctx, "الرن", 11, Ui.DIM);
+        title.setGravity(Gravity.RIGHT);
+        title.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+
+        TextView name = Ui.label(ctx, ringtoneName(), 15, Ui.TEXT);
+        name.setGravity(Gravity.RIGHT);
+        name.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+        name.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG);
+        name.setPadding(0, Ui.dp(ctx, 4), 0, 0);
+
+        TextView state = Ui.label(ctx, modeText + " · الصوت " + volume + "/" + max
+                + (IncomingRinger.isRinging() ? " · بيرن دلوقتي" : ""), 12, color);
+        state.setGravity(Gravity.RIGHT);
+        state.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+        state.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG);
+        state.setPadding(0, Ui.dp(ctx, 4), 0, 0);
+
+        card.addView(title);
+        card.addView(name);
+        card.addView(state);
+        return card;
+    }
+
+    private String ringtoneName() {
+        try {
+            Uri uri = RingtoneManager.getActualDefaultRingtoneUri(ctx,
+                    RingtoneManager.TYPE_RINGTONE);
+            if (uri == null) {
+                return "مفيش رن افتراضي متسجل";
+            }
+            android.media.Ringtone r = RingtoneManager.getRingtone(ctx, uri);
+            if (r != null) {
+                String title = r.getTitle(ctx);
+                if (!TextUtils.isEmpty(title)) {
+                    return title;
+                }
+            }
+            return uri.toString();
+        } catch (Throwable t) {
+            return "مش قادر أقرأ الرن (" + t.getClass().getSimpleName() + ")";
+        }
     }
 
     private View probeCard(UpdateChecker.Probe probe) {

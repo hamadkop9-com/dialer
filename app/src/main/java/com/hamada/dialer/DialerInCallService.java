@@ -1,6 +1,8 @@
 package com.hamada.dialer;
 
 import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
 import android.telecom.Call;
 import android.telecom.CallAudioState;
 import android.telecom.InCallService;
@@ -29,6 +31,8 @@ public class DialerInCallService extends InCallService {
     }
 
     static DialerInCallService instance;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
 
     private static Listener listener;
 
@@ -59,6 +63,7 @@ public class DialerInCallService extends InCallService {
     @Override
     public void onDestroy() {
         instance = null;
+        stopRinging();
         Listener l = listener;
         if (l != null) {
             l.onServiceGone();
@@ -74,12 +79,39 @@ public class DialerInCallService extends InCallService {
             notifyChanged();
             return;
         }
-        // Free our own tone generator before the call goes up: a tone of ours
-        // must never hold the audio path while the network ringback plays.
+        // Free our own tone generator before anything is played.
         Fx.release();
-        primeAudioForCall();
+        int state = Call.STATE_NEW;
+        try {
+            state = call.getState();
+        } catch (Exception ignored) {
+        }
+        if (state == Call.STATE_RINGING || state == Call.STATE_SIMULATED_RINGING) {
+            // An incoming call rings: the system does not ring for us (the
+            // manifest declares IN_CALL_SERVICE_RINGING), so we do it here.
+            // Touching the audio route now would send the ringtone to the
+            // earpiece and make it inaudible.
+            startRinging();
+        } else {
+            primeAudioForCall();
+        }
         showCallScreen();
         notifyChanged();
+    }
+
+    private void startRinging() {
+        try {
+            IncomingRinger.start(this);
+        } catch (Throwable t) {
+            // Never let the ringer take the call down with it.
+        }
+    }
+
+    private void stopRinging() {
+        try {
+            IncomingRinger.stop();
+        } catch (Throwable t) {
+        }
     }
 
     /**
@@ -152,6 +184,12 @@ public class DialerInCallService extends InCallService {
     @Override
     public void onCallRemoved(Call call) {
         super.onCallRemoved(call);
+        ringingCalls.remove(call);
+        answeredCalls.remove(call);
+        rejectedCalls.remove(call);
+        if (ringingCalls.isEmpty()) {
+            stopRinging();
+        }
         notifyChanged();
     }
 
@@ -193,9 +231,17 @@ public class DialerInCallService extends InCallService {
                 public void onStateChanged(Call c, int state) {
                     if (state == Call.STATE_RINGING || state == Call.STATE_SIMULATED_RINGING) {
                         ringingCalls.add(c);
+                        main.post(DialerInCallService.this::startRinging);
                     } else if (state == Call.STATE_ACTIVE) {
                         answeredCalls.add(c);
+                        // Answered: the ringtone stops at once and the call
+                        // moves to the earpiece, unmuted.
+                        main.post(() -> {
+                            stopRinging();
+                            primeAudioForCall();
+                        });
                     } else if (state == Call.STATE_DISCONNECTED) {
+                        main.post(DialerInCallService.this::stopRinging);
                         boolean missed = ringingCalls.contains(c)
                                 && !answeredCalls.contains(c)
                                 && !rejectedCalls.contains(c);
