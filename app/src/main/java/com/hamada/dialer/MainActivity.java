@@ -24,6 +24,7 @@ public class MainActivity extends AppCompatActivity {
 
     private static final int REQ_PERMS = 10;
     private static final int REQ_ROLE = 20;
+    private static final int REQ_CONTACTS = 30;
 
     private static final String[] PERMS = {
             Manifest.permission.READ_CALL_LOG,
@@ -40,6 +41,8 @@ public class MainActivity extends AppCompatActivity {
     private ImageView star;
     private int current = 0;
     private boolean firstResume = true;
+    private boolean contactsAsked = false;
+    private boolean permRequestPending = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -179,6 +182,10 @@ public class MainActivity extends AppCompatActivity {
             logScreen.load();
         } else if (index == 1) {
             v = keypad.getView();
+            // Fresh contacts and call log for the search, plus the permission the
+            // search needs the first time this screen opens.
+            keypad.refresh();
+            askContacts();
         } else {
             v = contacts.getView();
             contacts.load();
@@ -196,18 +203,42 @@ public class MainActivity extends AppCompatActivity {
         for (String perm : PERMS) {
             if (ContextCompat.checkSelfPermission(this, perm)
                     != PackageManager.PERMISSION_GRANTED) {
+                permRequestPending = true;
                 ActivityCompat.requestPermissions(this, PERMS, REQ_PERMS);
                 return;
             }
         }
     }
 
+    /** READ_CONTACTS on its own, the first time the search screen opens. */
+    private void askContacts() {
+        if (contactsAsked || permRequestPending) {
+            return;
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
+                == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        contactsAsked = true;
+        permRequestPending = true;
+        ActivityCompat.requestPermissions(this,
+                new String[]{Manifest.permission.READ_CONTACTS}, REQ_CONTACTS);
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions,
                                            @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        permRequestPending = false;
         if (requestCode == REQ_PERMS) {
             show(current);
+        } else if (requestCode == REQ_CONTACTS) {
+            // Granted: pull the contacts in. Denied: the search keeps working on
+            // the call log alone.
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
+                    == PackageManager.PERMISSION_GRANTED) {
+                keypad.refresh();
+            }
         }
     }
 

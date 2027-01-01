@@ -4,22 +4,76 @@ import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.CallLog;
+import android.provider.ContactsContract;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
+import android.widget.AbsListView;
+import android.widget.BaseAdapter;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.TextView;
 
 import androidx.core.content.ContextCompat;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Keypad screen with live search.
+ *
+ * The big card on top shows the number being typed; as soon as there is
+ * something to look for, a results list opens under it. Contacts and the call
+ * log are read once in the background into memory, and each keystroke only
+ * filters that list (after a short debounce), so typing never touches the
+ * database.
+ *
+ * With an empty field the card keeps its old look: an empty panel with the
+ * "اكتب رقم" hint and no list.
+ */
 public class KeypadScreen {
+
+    private static final int SEARCH_DELAY_MS = 150;
+    private static final int MAX_RESULTS = 60;
+    private static final int MAX_CALLS = 600;
+
+    private static final int ID_ICON = 1;
+    private static final int ID_NAME = 2;
+    private static final int ID_NUMBER = 3;
 
     private final Context ctx;
     private final LinearLayout root;
+    private final LinearLayout displayBlock;
     private final TextView display;
     private final TextView hint;
+    private final TextView emptyView;
+    private final ListView results;
+    private final ResultAdapter adapter;
     private final StringBuilder typed = new StringBuilder();
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    /** Everything searchable, loaded once (main thread only). */
+    private final List<Entry> entries = new ArrayList<>();
+    /** What the list shows right now (main thread only). */
+    private final List<Entry> hits = new ArrayList<>();
+
+    private boolean loading = false;
+    private boolean reloadWanted = false;
+    private boolean dataReady = false;
+
+    private final Runnable searchTask = this::runSearch;
 
     public KeypadScreen(Context ctx) {
         this.ctx = ctx;
@@ -38,6 +92,15 @@ public class KeypadScreen {
         dlp.setMargins(0, Ui.dp(ctx, 4), 0, Ui.dp(ctx, 12));
         displayCard.setLayoutParams(dlp);
 
+        // Number + hint sit in their own block: it fills the card when the field
+        // is empty (the old look) and shrinks to the top when results are shown.
+        displayBlock = new LinearLayout(ctx);
+        displayBlock.setOrientation(LinearLayout.VERTICAL);
+        displayBlock.setGravity(Gravity.CENTER);
+        displayBlock.setPadding(Ui.dp(ctx, 8), Ui.dp(ctx, 14), Ui.dp(ctx, 8), Ui.dp(ctx, 6));
+        displayBlock.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
         display = Ui.label(ctx, "", 34, Ui.TEXT);
         display.setGravity(Gravity.CENTER);
         display.setSingleLine(true);
@@ -47,8 +110,36 @@ public class KeypadScreen {
         hint.setGravity(Gravity.CENTER);
         hint.setPadding(0, Ui.dp(ctx, 6), 0, 0);
 
-        displayCard.addView(display);
-        displayCard.addView(hint);
+        displayBlock.addView(display);
+        displayBlock.addView(hint);
+        displayCard.addView(displayBlock);
+
+        emptyView = Ui.label(ctx, "مفيش نتايج", 12, Ui.DIM);
+        emptyView.setGravity(Gravity.CENTER);
+        emptyView.setPadding(0, Ui.dp(ctx, 12), 0, Ui.dp(ctx, 12));
+        emptyView.setVisibility(View.GONE);
+        displayCard.addView(emptyView);
+
+        results = new ListView(ctx);
+        results.setVisibility(View.GONE);
+        results.setBackgroundColor(0x00000000);
+        results.setDivider(new ColorDrawable(0x00000000));
+        results.setDividerHeight(Ui.dp(ctx, 6));
+        results.setSelector(new ColorDrawable(0x00000000));
+        results.setClipToPadding(false);
+        results.setPadding(Ui.dp(ctx, 4), 0, Ui.dp(ctx, 4), Ui.dp(ctx, 6));
+        results.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        adapter = new ResultAdapter();
+        results.setAdapter(adapter);
+        results.setOnItemClickListener((parent, view, position, id) -> {
+            if (position >= 0 && position < hits.size()) {
+                Fx.tick();
+                call(hits.get(position).number);
+            }
+        });
+        displayCard.addView(results);
+
         root.addView(displayCard);
 
         String[][] keys = {
@@ -96,6 +187,8 @@ public class KeypadScreen {
         bottom.addView(back);
         bottom.addView(call);
         root.addView(bottom);
+
+        refresh();
     }
 
     private View keyCell(String digit, String sub) {
@@ -136,28 +229,239 @@ public class KeypadScreen {
         if (number != null) {
             typed.append(number);
         }
-        refresh();
+        refreshDisplay();
     }
+
+    /**
+     * Re-reads contacts and the call log in the background and folds the result
+     * into the in-memory list. Safe to call on every visit to the screen.
+     */
+    public void refresh() {
+        if (loading) {
+            reloadWanted = true;
+            return;
+        }
+        loading = true;
+        new Thread(() -> {
+            List<Entry> loaded;
+            try {
+                loaded = readEntries();
+            } catch (Throwable t) {
+                loaded = new ArrayList<>();
+            }
+            final List<Entry> ready = loaded;
+            handler.post(() -> {
+                loading = false;
+                dataReady = true;
+                entries.clear();
+                entries.addAll(ready);
+                if (typed.length() > 0) {
+                    scheduleSearch();
+                }
+                if (reloadWanted) {
+                    reloadWanted = false;
+                    refresh();
+                }
+            });
+        }, "keypad-search").start();
+    }
+
+    // ---- loading ------------------------------------------------------------
+
+    private List<Entry> readEntries() {
+        Map<String, Entry> merged = new LinkedHashMap<>();
+
+        if (allowed(Manifest.permission.READ_CONTACTS)) {
+            String[] projection = {
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER
+            };
+            try (Cursor c = ctx.getContentResolver().query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI, projection,
+                    null, null,
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " ASC")) {
+                if (c != null) {
+                    int nName = c.getColumnIndexOrThrow(
+                            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME);
+                    int nNumber = c.getColumnIndexOrThrow(
+                            ContactsContract.CommonDataKinds.Phone.NUMBER);
+                    while (c.moveToNext()) {
+                        Entry e = new Entry(c.getString(nName), c.getString(nNumber), -1, 0);
+                        if (e.digits.isEmpty()) {
+                            continue;
+                        }
+                        Entry old = merged.get(e.digits);
+                        if (old == null || old.name.isEmpty()) {
+                            merged.put(e.digits, e);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // Permission pulled away or provider missing: search the log only.
+            }
+        }
+
+        if (allowed(Manifest.permission.READ_CALL_LOG)) {
+            String[] projection = {
+                    CallLog.Calls.NUMBER,
+                    CallLog.Calls.CACHED_NAME,
+                    CallLog.Calls.TYPE,
+                    CallLog.Calls.DATE
+            };
+            try (Cursor c = ctx.getContentResolver().query(CallLog.Calls.CONTENT_URI,
+                    projection, null, null, CallLog.Calls.DATE + " DESC")) {
+                if (c != null) {
+                    int nNumber = c.getColumnIndexOrThrow(CallLog.Calls.NUMBER);
+                    int nName = c.getColumnIndexOrThrow(CallLog.Calls.CACHED_NAME);
+                    int nType = c.getColumnIndexOrThrow(CallLog.Calls.TYPE);
+                    int nDate = c.getColumnIndexOrThrow(CallLog.Calls.DATE);
+                    int seen = 0;
+                    while (c.moveToNext() && seen < MAX_CALLS) {
+                        seen++;
+                        Entry call = new Entry(c.getString(nName), c.getString(nNumber),
+                                c.getInt(nType), c.getLong(nDate));
+                        if (call.digits.isEmpty()) {
+                            continue;
+                        }
+                        Entry old = merged.get(call.digits);
+                        if (old == null) {
+                            merged.put(call.digits, call);
+                        } else if (old.callType < 0) {
+                            // Keep the contact's name, but remember the newest call.
+                            merged.put(call.digits, new Entry(old.name, old.number,
+                                    call.callType, call.when));
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // No call log access: contacts alone still search fine.
+            }
+        }
+
+        return new ArrayList<>(merged.values());
+    }
+
+    // ---- search -------------------------------------------------------------
+
+    private void scheduleSearch() {
+        handler.removeCallbacks(searchTask);
+        if (typed.length() == 0) {
+            runSearch();
+            return;
+        }
+        handler.postDelayed(searchTask, SEARCH_DELAY_MS);
+    }
+
+    private void runSearch() {
+        hits.clear();
+        String query = typed.toString().trim();
+        if (query.isEmpty()) {
+            showResults(false);
+            return;
+        }
+
+        String text = query.toLowerCase(Locale.ROOT);
+        String digits = digitsOf(query);
+        List<Hit> found = new ArrayList<>();
+        for (Entry e : entries) {
+            int rank = rankOf(e, text, digits);
+            if (rank >= 0) {
+                found.add(new Hit(e, rank));
+            }
+        }
+        Collections.sort(found, (a, b) -> {
+            if (a.rank != b.rank) {
+                return a.rank - b.rank;
+            }
+            if (a.entry.when != b.entry.when) {
+                return a.entry.when > b.entry.when ? -1 : 1;
+            }
+            return a.entry.name.compareTo(b.entry.name);
+        });
+        for (int i = 0; i < found.size() && i < MAX_RESULTS; i++) {
+            hits.add(found.get(i).entry);
+        }
+        showResults(true);
+    }
+
+    /**
+     * 0 = exact, 1 = starts with / same last seven digits, 2 = name contains,
+     * 3 = digits appear somewhere, -1 = no match.
+     */
+    private static int rankOf(Entry e, String text, String digits) {
+        int rank = -1;
+        if (!text.isEmpty() && !e.nameLower.isEmpty()) {
+            if (e.nameLower.startsWith(text)) {
+                rank = 0;
+            } else if (e.nameLower.contains(text)) {
+                rank = 2;
+            }
+        }
+        if (!digits.isEmpty()) {
+            int byNumber;
+            if (e.digits.equals(digits)) {
+                byNumber = 0;
+            } else if (digits.length() >= 7) {
+                byNumber = e.digits.endsWith(digits.substring(digits.length() - 7)) ? 1 : -1;
+            } else if (e.digits.startsWith(digits)) {
+                byNumber = 1;
+            } else if (e.digits.contains(digits)) {
+                byNumber = 3;
+            } else {
+                byNumber = -1;
+            }
+            if (byNumber >= 0 && (rank < 0 || byNumber < rank)) {
+                rank = byNumber;
+            }
+        }
+        return rank;
+    }
+
+    private void showResults(boolean hasQuery) {
+        adapter.notifyDataSetChanged();
+
+        LinearLayout.LayoutParams lp =
+                (LinearLayout.LayoutParams) displayBlock.getLayoutParams();
+        if (hasQuery) {
+            lp.height = LinearLayout.LayoutParams.WRAP_CONTENT;
+            lp.weight = 0f;
+        } else {
+            lp.height = 0;
+            lp.weight = 1f;
+        }
+        displayBlock.setLayoutParams(lp);
+
+        boolean visible = hasQuery && !hits.isEmpty();
+        results.setVisibility(visible ? View.VISIBLE : View.GONE);
+        boolean noHits = hasQuery && dataReady && hits.isEmpty();
+        emptyView.setText(noHits ? "مفيش نتايج" : "");
+        emptyView.setVisibility(noHits ? View.VISIBLE : View.GONE);
+    }
+
+    // ---- typing -------------------------------------------------------------
 
     private void append(String d) {
         if (typed.length() >= 20) {
             return;
         }
         typed.append(d);
-        refresh();
+        refreshDisplay();
     }
 
     private void backspace() {
         if (typed.length() > 0) {
             typed.deleteCharAt(typed.length() - 1);
         }
-        refresh();
+        refreshDisplay();
     }
 
-    private void refresh() {
+    private void refreshDisplay() {
         display.setText(typed.toString());
         hint.setText(typed.length() == 0 ? "اكتب رقم" : "");
+        scheduleSearch();
     }
+
+    // ---- calling ------------------------------------------------------------
 
     private void placeCall() {
         String num = typed.toString().trim();
@@ -165,17 +469,213 @@ public class KeypadScreen {
             hint.setText("اكتب رقم الأول");
             return;
         }
-        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CALL_PHONE)
-                != PackageManager.PERMISSION_GRANTED) {
+        if (!allowed(Manifest.permission.CALL_PHONE)) {
             hint.setText("محتاج صلاحية إجراء المكالمات");
             return;
         }
+        dial(num, Intent.ACTION_CALL);
+    }
+
+    /** Tapping a result calls straight away (dial screen only without permission). */
+    private void call(String number) {
+        if (TextUtils.isEmpty(number)) {
+            return;
+        }
+        dial(number, allowed(Manifest.permission.CALL_PHONE)
+                ? Intent.ACTION_CALL : Intent.ACTION_DIAL);
+    }
+
+    private void dial(String number, String action) {
         try {
-            Intent i = new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(num)));
+            Intent i = new Intent(action, Uri.parse("tel:" + Uri.encode(number)));
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(i);
         } catch (Exception e) {
             hint.setText("مش قادر أطلب: " + e.getMessage());
+        }
+    }
+
+    // ---- helpers ------------------------------------------------------------
+
+    private boolean allowed(String permission) {
+        return ContextCompat.checkSelfPermission(ctx, permission)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /**
+     * Digits only, with the +20 / 0020 / 0 prefixes removed so the same number
+     * written in different ways compares equal.
+     */
+    static String digitsOf(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        StringBuilder b = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
+            if (ch >= '0' && ch <= '9') {
+                b.append(ch);
+            }
+        }
+        String d = b.toString();
+        if (d.startsWith("00")) {
+            d = d.substring(2);
+        }
+        if (d.startsWith("20") && d.length() > 9) {
+            d = d.substring(2);
+        }
+        if (d.startsWith("0") && d.length() > 7) {
+            d = d.substring(1);
+        }
+        return d;
+    }
+
+    private static int colorFor(int type) {
+        if (type < 0) {
+            return Ui.NEON;
+        }
+        switch (type) {
+            case CallLog.Calls.MISSED_TYPE:
+            case CallLog.Calls.REJECTED_TYPE:
+            case CallLog.Calls.BLOCKED_TYPE:
+                return Ui.RED;
+            case CallLog.Calls.OUTGOING_TYPE:
+                return Ui.NEON;
+            default:
+                return Ui.GREEN;
+        }
+    }
+
+    private static String glyphFor(int type) {
+        switch (type) {
+            case CallLog.Calls.MISSED_TYPE:
+            case CallLog.Calls.REJECTED_TYPE:
+            case CallLog.Calls.BLOCKED_TYPE:
+                return Glyphs.MISSED;
+            case CallLog.Calls.OUTGOING_TYPE:
+                return Glyphs.OUT;
+            default:
+                return Glyphs.CALL;
+        }
+    }
+
+    private static final class Entry {
+        final String name;
+        final String number;
+        final String digits;
+        final String nameLower;
+        final int callType;
+        final long when;
+
+        Entry(String name, String number, int callType, long when) {
+            this.name = name == null ? "" : name.trim();
+            this.number = number == null ? "" : number.trim();
+            this.digits = digitsOf(this.number);
+            this.nameLower = this.name.toLowerCase(Locale.ROOT);
+            this.callType = callType;
+            this.when = when;
+        }
+    }
+
+    private static final class Hit {
+        final Entry entry;
+        final int rank;
+
+        Hit(Entry entry, int rank) {
+            this.entry = entry;
+            this.rank = rank;
+        }
+    }
+
+    private class ResultAdapter extends BaseAdapter {
+
+        @Override
+        public int getCount() {
+            return hits.size();
+        }
+
+        @Override
+        public Object getItem(int position) {
+            return hits.get(position);
+        }
+
+        @Override
+        public long getItemId(int position) {
+            return position;
+        }
+
+        @Override
+        public View getView(int position, View convertView, ViewGroup parent) {
+            LinearLayout card;
+            if (convertView == null) {
+                card = new LinearLayout(ctx);
+                card.setOrientation(LinearLayout.HORIZONTAL);
+                card.setGravity(Gravity.CENTER_VERTICAL);
+                card.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 9), Ui.dp(ctx, 12), Ui.dp(ctx, 9));
+                card.setLayoutParams(new AbsListView.LayoutParams(
+                        AbsListView.LayoutParams.MATCH_PARENT,
+                        AbsListView.LayoutParams.WRAP_CONTENT));
+
+                ImageView icon = new ImageView(ctx);
+                icon.setId(ID_ICON);
+                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                        Ui.dp(ctx, 20), Ui.dp(ctx, 20));
+                ilp.setMarginEnd(Ui.dp(ctx, 10));
+                icon.setLayoutParams(ilp);
+                card.addView(icon);
+
+                LinearLayout texts = new LinearLayout(ctx);
+                texts.setOrientation(LinearLayout.VERTICAL);
+                texts.setGravity(Gravity.CENTER_VERTICAL);
+                texts.setLayoutParams(new LinearLayout.LayoutParams(0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+                TextView name = Ui.label(ctx, "", 15, Ui.TEXT);
+                name.setId(ID_NAME);
+                name.setSingleLine(true);
+                name.setEllipsize(TextUtils.TruncateAt.END);
+                name.setGravity(Gravity.RIGHT);
+                name.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+                name.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG);
+
+                TextView number = Ui.label(ctx, "", 12, Ui.DIM);
+                number.setId(ID_NUMBER);
+                number.setSingleLine(true);
+                number.setEllipsize(TextUtils.TruncateAt.END);
+                number.setGravity(Gravity.RIGHT);
+                number.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+                number.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG);
+
+                texts.addView(name);
+                texts.addView(number);
+                card.addView(texts);
+            } else {
+                card = (LinearLayout) convertView;
+            }
+
+            Entry e = hits.get(position);
+            boolean hasName = !e.name.isEmpty();
+            int color = colorFor(e.callType);
+
+            TextView name = card.findViewById(ID_NAME);
+            TextView number = card.findViewById(ID_NUMBER);
+            ImageView icon = card.findViewById(ID_ICON);
+
+            name.setText(hasName ? e.name : e.number);
+            number.setText(e.number);
+            number.setVisibility(hasName ? View.VISIBLE : View.GONE);
+
+            if (e.callType >= 0) {
+                icon.setVisibility(View.VISIBLE);
+                icon.setImageDrawable(Glyphs.make(glyphFor(e.callType), color));
+            } else {
+                // A saved contact: no call icon, but keep the text column aligned.
+                icon.setVisibility(View.INVISIBLE);
+            }
+
+            card.setBackground(Ui.touchable(ctx, Ui.CARD_INNER,
+                    Ui.alpha(color, 0x55), 16));
+            return card;
         }
     }
 }
