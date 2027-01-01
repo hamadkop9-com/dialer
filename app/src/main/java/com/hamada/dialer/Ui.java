@@ -1,7 +1,9 @@
 package com.hamada.dialer;
 
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
 import android.widget.Button;
 import android.widget.TextView;
@@ -10,11 +12,13 @@ final class Ui {
 
     static final int BG = 0xFF05070D;
     static final int SURFACE = 0xFF0C1220;
+    static final int CARD = 0xFF101828;
     static final int NEON = 0xFF00E5FF;
     static final int TEXT = 0xFFE8F6FF;
     static final int DIM = 0xFF6E8CA0;
     static final int GREEN = 0xFF00FFA3;
     static final int RED = 0xFFFF2D6F;
+    static final int LINE = 0x33FFFFFF;
 
     private Ui() {
     }
@@ -32,6 +36,11 @@ final class Ui {
             g.setStroke(dp(c, 1.2f), stroke);
         }
         return g;
+    }
+
+    static RippleDrawable touchable(Context c, int fill, int stroke, float radiusDp) {
+        GradientDrawable body = round(c, fill, stroke, radiusDp);
+        return new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), body, null);
     }
 
     static TextView label(Context c, String text, float size, int color) {

@@ -26,20 +26,30 @@ public class KeypadScreen {
         root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Ui.BG);
-        int p = Ui.dp(ctx, 14);
+        int p = Ui.dp(ctx, 12);
         root.setPadding(p, p, p, p);
 
-        display = Ui.label(ctx, "", 32, Ui.TEXT);
+        LinearLayout displayCard = new LinearLayout(ctx);
+        displayCard.setOrientation(LinearLayout.VERTICAL);
+        displayCard.setGravity(Gravity.CENTER);
+        displayCard.setBackground(Ui.round(ctx, Ui.CARD, Ui.NEON, 20));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        dlp.setMargins(0, Ui.dp(ctx, 4), 0, Ui.dp(ctx, 12));
+        displayCard.setLayoutParams(dlp);
+
+        display = Ui.label(ctx, "", 34, Ui.TEXT);
         display.setGravity(Gravity.CENTER);
         display.setSingleLine(true);
         display.setEllipsize(TextUtils.TruncateAt.START);
-        root.addView(display, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         hint = Ui.label(ctx, "اكتب رقم", 12, Ui.DIM);
         hint.setGravity(Gravity.CENTER);
-        hint.setPadding(0, 0, 0, Ui.dp(ctx, 8));
-        root.addView(hint);
+        hint.setPadding(0, Ui.dp(ctx, 6), 0, 0);
+
+        displayCard.addView(display);
+        displayCard.addView(hint);
+        root.addView(displayCard);
 
         String[][] keys = {
                 {"1", ""}, {"2", "ABC"}, {"3", "DEF"},
@@ -61,17 +71,23 @@ public class KeypadScreen {
         bottom.setOrientation(LinearLayout.HORIZONTAL);
         bottom.setPadding(0, Ui.dp(ctx, 12), 0, 0);
 
-        TextView back = Ui.button(ctx, "⌫", 20, Ui.TEXT, Ui.SURFACE, Ui.NEON);
+        TextView back = Ui.button(ctx, "⌫", 20, Ui.TEXT, Ui.CARD, Ui.NEON);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         blp.setMargins(0, 0, Ui.dp(ctx, 10), 0);
         back.setLayoutParams(blp);
-        back.setOnClickListener(v -> backspace());
+        back.setOnClickListener(v -> {
+            Fx.tick();
+            backspace();
+        });
 
         TextView call = Ui.button(ctx, "اتصال", 18, Ui.BG, Ui.GREEN, 0);
         call.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 2f));
-        call.setOnClickListener(v -> placeCall());
+        call.setOnClickListener(v -> {
+            Fx.tick();
+            placeCall();
+        });
 
         bottom.addView(back);
         bottom.addView(call);
@@ -82,8 +98,8 @@ public class KeypadScreen {
         LinearLayout cell = new LinearLayout(ctx);
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setGravity(Gravity.CENTER);
-        cell.setBackground(Ui.round(ctx, Ui.SURFACE, Ui.NEON, 22));
-        cell.setPadding(0, Ui.dp(ctx, 14), 0, Ui.dp(ctx, 14));
+        cell.setBackground(Ui.touchable(ctx, Ui.CARD, Ui.NEON, 22));
+        cell.setPadding(0, Ui.dp(ctx, 16), 0, Ui.dp(ctx, 16));
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -91,14 +107,19 @@ public class KeypadScreen {
         lp.setMargins(m, m, m, m);
         cell.setLayoutParams(lp);
 
-        TextView d = Ui.label(ctx, digit, 26, Ui.TEXT);
+        TextView d = Ui.label(ctx, digit, 27, Ui.TEXT);
         d.setGravity(Gravity.CENTER);
         TextView s = Ui.label(ctx, sub, 9, Ui.NEON);
         s.setGravity(Gravity.CENTER);
 
         cell.addView(d);
         cell.addView(s);
-        cell.setOnClickListener(v -> append(digit));
+        cell.setOnClickListener(v -> {
+            if (digit.length() > 0) {
+                Fx.digit(digit.charAt(0));
+            }
+            append(digit);
+        });
         return cell;
     }
 

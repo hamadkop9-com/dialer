@@ -113,7 +113,10 @@ public class MainActivity extends AppCompatActivity {
         t.setPadding(pad, pad, pad, pad);
         t.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        t.setOnClickListener(v -> show(index));
+        t.setOnClickListener(v -> {
+            Fx.tick();
+            show(index);
+        });
         return t;
     }
 
@@ -153,6 +156,12 @@ public class MainActivity extends AppCompatActivity {
         if (requestCode == REQ_PERMS) {
             show(current);
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        Fx.release();
+        super.onDestroy();
     }
 
     private void requestDefault() {
