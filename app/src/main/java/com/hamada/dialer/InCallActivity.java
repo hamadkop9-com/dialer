@@ -492,6 +492,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
     @Override
     protected void onResume() {
         super.onResume();
+        CallOverlay.get().setFullScreenVisible(true);
         DialerInCallService.setListener(this);
         pickCall();
         if (activeSince > 0) {
@@ -503,6 +504,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
     @Override
     protected void onPause() {
         handler.removeCallbacks(tick);
+        CallOverlay.get().setFullScreenVisible(false);
         super.onPause();
     }
 

@@ -1,8 +1,11 @@
 package com.hamada.dialer;
 
+import android.app.KeyguardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.telecom.Call;
 import android.telecom.CallAudioState;
 import android.telecom.InCallService;
@@ -33,6 +36,8 @@ public class DialerInCallService extends InCallService {
     static DialerInCallService instance;
 
     private final Handler main = new Handler(Looper.getMainLooper());
+    /** True while the heads-up for the ringing call is on screen. */
+    private boolean headsUpPosted = false;
 
     private static Listener listener;
 
@@ -64,6 +69,8 @@ public class DialerInCallService extends InCallService {
     public void onDestroy() {
         instance = null;
         stopRinging();
+        IncomingCallNotifier.cancel(this);
+        CallOverlay.get().callEnded();
         Listener l = listener;
         if (l != null) {
             l.onServiceGone();
@@ -92,11 +99,78 @@ public class DialerInCallService extends InCallService {
             // Touching the audio route now would send the ringtone to the
             // earpiece and make it inaudible.
             startRinging();
+            ringOrNotify(call);
         } else {
             primeAudioForCall();
+            showCallScreen();
         }
-        showCallScreen();
         notifyChanged();
+    }
+
+    /**
+     * A ringing call: the whole screen when the phone is locked or the display
+     * is off, a heads-up with «رد» and «رفض» when the user is in another app.
+     */
+    private void ringOrNotify(Call call) {
+        if (screenAwakeAndUnlocked()) {
+            headsUpPosted = true;
+            IncomingCallNotifier.show(this, callerName(call), numberOf(call));
+        } else {
+            headsUpPosted = false;
+            showCallScreen();
+        }
+    }
+
+    private boolean screenAwakeAndUnlocked() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            boolean awake = pm == null || pm.isInteractive();
+            boolean locked = km != null && km.isKeyguardLocked();
+            return awake && !locked;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static String callerName(Call call) {
+        try {
+            Call.Details details = call.getDetails();
+            if (details != null) {
+                String name = details.getCallerDisplayName();
+                if (name != null && !name.trim().isEmpty()) {
+                    return name.trim();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    /** Ends the live call, from the floating window. */
+    static void hangupActive() {
+        List<Call> calls = calls();
+        if (calls == null) {
+            return;
+        }
+        for (Call call : calls) {
+            int state;
+            try {
+                state = call.getState();
+            } catch (Exception e) {
+                continue;
+            }
+            if (state == Call.STATE_DISCONNECTED || state == Call.STATE_DISCONNECTING) {
+                continue;
+            }
+            new Thread(() -> {
+                try {
+                    call.disconnect();
+                } catch (Exception ignored) {
+                }
+            }, "overlay-hangup").start();
+            return;
+        }
     }
 
     private void startRinging() {
@@ -189,6 +263,10 @@ public class DialerInCallService extends InCallService {
         rejectedCalls.remove(call);
         if (ringingCalls.isEmpty()) {
             stopRinging();
+            IncomingCallNotifier.cancel(this);
+        }
+        if (getCalls() == null || getCalls().isEmpty()) {
+            CallOverlay.get().callEnded();
         }
         notifyChanged();
     }
@@ -231,17 +309,34 @@ public class DialerInCallService extends InCallService {
                 public void onStateChanged(Call c, int state) {
                     if (state == Call.STATE_RINGING || state == Call.STATE_SIMULATED_RINGING) {
                         ringingCalls.add(c);
-                        main.post(DialerInCallService.this::startRinging);
+                        main.post(() -> {
+                            startRinging();
+                            ringOrNotify(c);
+                        });
                     } else if (state == Call.STATE_ACTIVE) {
                         answeredCalls.add(c);
-                        // Answered: the ringtone stops at once and the call
-                        // moves to the earpiece, unmuted.
+                        // Answered: the ringtone and the heads-up stop at once,
+                        // the call moves to the earpiece, and the small floating
+                        // window takes over whenever the call screen is not in
+                        // front.
                         main.post(() -> {
                             stopRinging();
+                            IncomingCallNotifier.cancel(DialerInCallService.this);
                             primeAudioForCall();
+                            if (headsUpPosted) {
+                                headsUpPosted = false;
+                                showCallScreen();
+                            }
+                            CallOverlay.get().callStarted(DialerInCallService.this,
+                                    callerName(c), numberOf(c),
+                                    DialerInCallService::hangupActive);
                         });
                     } else if (state == Call.STATE_DISCONNECTED) {
-                        main.post(DialerInCallService.this::stopRinging);
+                        main.post(() -> {
+                            stopRinging();
+                            IncomingCallNotifier.cancel(DialerInCallService.this);
+                            CallOverlay.get().callEnded();
+                        });
                         boolean missed = ringingCalls.contains(c)
                                 && !answeredCalls.contains(c)
                                 && !rejectedCalls.contains(c);

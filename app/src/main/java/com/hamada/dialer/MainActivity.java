@@ -3,6 +3,7 @@ package com.hamada.dialer;
 import android.Manifest;
 import android.app.role.RoleManager;
 import android.content.Intent;
+import android.provider.Settings;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.net.Uri;
@@ -139,6 +140,7 @@ public class MainActivity extends AppCompatActivity {
 
         show(0);
         askPerms();
+        askOverlayOnce();
         handleIntent(getIntent());
         // Asks GitHub for a newer release on a background thread; any failure
         // (offline, timeout, bad response) is silent and the app just carries on.
@@ -443,6 +445,27 @@ public class MainActivity extends AppCompatActivity {
                 ContactsCache.get().invalidate();
                 keypad.refresh();
             }
+        }
+    }
+
+    /**
+     * The floating call window needs «draw over other apps». It is asked for
+     * once; without it the window simply never appears.
+     */
+    private void askOverlayOnce() {
+        try {
+            if (Settings.canDrawOverlays(this)) {
+                return;
+            }
+            android.content.SharedPreferences prefs =
+                    getSharedPreferences("dialer_ui", MODE_PRIVATE);
+            if (prefs.getBoolean("overlay_asked", false)) {
+                return;
+            }
+            prefs.edit().putBoolean("overlay_asked", true).apply();
+            startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Exception ignored) {
         }
     }
 
