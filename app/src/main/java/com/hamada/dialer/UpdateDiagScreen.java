@@ -184,7 +184,10 @@ public class UpdateDiagScreen {
         head.setGravity(Gravity.RIGHT);
         head.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
 
-        TextView value = Ui.label(ctx, name + "  (versionCode " + code + ")", 18, Ui.TEXT);
+        String clean = UpdateChecker.clean(name);
+        TextView value = Ui.label(ctx,
+                (clean.isEmpty() ? "؟" : clean) + "  (versionCode " + code + ")",
+                18, Ui.TEXT);
         value.setGravity(Gravity.RIGHT);
         value.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
         value.setTextDirection(View.TEXT_DIRECTION_LTR);
@@ -192,6 +195,16 @@ public class UpdateDiagScreen {
 
         card.addView(head);
         card.addView(value);
+
+        // The raw versionName, so the cleaning is visible with the eye.
+        if (!clean.equals(name)) {
+            TextView raw = Ui.label(ctx, "الخام: " + name, 11, Ui.DIM);
+            raw.setGravity(Gravity.RIGHT);
+            raw.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+            raw.setTextDirection(View.TEXT_DIRECTION_LTR);
+            raw.setPadding(0, Ui.dp(ctx, 2), 0, 0);
+            card.addView(raw);
+        }
         return card;
     }
 
@@ -250,11 +263,22 @@ public class UpdateDiagScreen {
         title.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
 
         String latest = TextUtils.isEmpty(report.latest) ? "—" : report.latest;
-        TextView latestView = Ui.label(ctx, "الأحدث: " + latest, 16, Ui.TEXT);
+        TextView latestView = Ui.label(ctx, "الأحدث (منضف): " + latest, 16, Ui.TEXT);
         latestView.setGravity(Gravity.RIGHT);
         latestView.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
         latestView.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG);
         latestView.setPadding(0, Ui.dp(ctx, 4), 0, 0);
+
+        // The tag exactly as GitHub returned it, next to the cleaned version.
+        String raw = report.latestRaw;
+        TextView rawView = null;
+        if (!TextUtils.isEmpty(raw) && !raw.equals(latest)) {
+            rawView = Ui.label(ctx, "الخام: " + raw, 11, Ui.DIM);
+            rawView.setGravity(Gravity.RIGHT);
+            rawView.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+            rawView.setTextDirection(View.TEXT_DIRECTION_LTR);
+            rawView.setPadding(0, Ui.dp(ctx, 2), 0, 0);
+        }
 
         TextView decision = Ui.label(ctx, decisionLabel(report.decision), 14, color);
         decision.setGravity(Gravity.RIGHT);
@@ -263,6 +287,9 @@ public class UpdateDiagScreen {
 
         card.addView(title);
         card.addView(latestView);
+        if (rawView != null) {
+            card.addView(rawView);
+        }
         card.addView(decision);
 
         if (!TextUtils.isEmpty(report.error)) {

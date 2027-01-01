@@ -126,9 +126,14 @@ final class UpdateChecker {
     /** The whole answer of one check: every attempt plus the decision. */
     static final class Report {
         String installedName = "";
+        /** installedName after {@link #clean}, e.g. "2.3". */
+        String installedClean = "";
         int installedCode = 0;
         long at = 0;
+        /** The newest version after {@link #clean}, e.g. "2.3". */
         String latest = "";
+        /** The tag exactly as GitHub returned it, e.g. "v2.3". */
+        String latestRaw = "";
         String downloadUrl = "";
         /** "update", "none" or "failed". */
         String decision = "failed";
@@ -139,9 +144,11 @@ final class UpdateChecker {
             JSONObject o = new JSONObject();
             try {
                 o.put("installedName", installedName);
+                o.put("installedClean", installedClean);
                 o.put("installedCode", installedCode);
                 o.put("at", at);
                 o.put("latest", latest);
+                o.put("latestRaw", latestRaw);
                 o.put("downloadUrl", downloadUrl);
                 o.put("decision", decision);
                 o.put("error", error);
@@ -163,9 +170,11 @@ final class UpdateChecker {
                 JSONObject o = new JSONObject(json);
                 Report r = new Report();
                 r.installedName = o.optString("installedName", "");
+                r.installedClean = o.optString("installedClean", "");
                 r.installedCode = o.optInt("installedCode", 0);
                 r.at = o.optLong("at", 0);
                 r.latest = o.optString("latest", "");
+                r.latestRaw = o.optString("latestRaw", "");
                 r.downloadUrl = o.optString("downloadUrl", "");
                 r.decision = o.optString("decision", "failed");
                 r.error = o.optString("error", "");
@@ -196,12 +205,21 @@ final class UpdateChecker {
         long last = prefs.getLong(KEY_TIME, 0L);
         String pendingVersion = prefs.getString(KEY_VERSION, "");
         String pendingUrl = prefs.getString(KEY_URL, "");
+        final String installed = installedVersion(activity);
 
         // A check from the last ten minutes still stands: reuse its answer
-        // instead of asking GitHub again.
+        // instead of asking GitHub again. A pending version that the app has
+        // already reached is dropped here, so a stale cache can never raise a
+        // dialog for the version that is installed.
         if (System.currentTimeMillis() - last < MIN_GAP_MS) {
             if (!TextUtils.isEmpty(pendingVersion)) {
-                show(activity, pendingVersion, pendingUrl);
+                if (compareVersions(pendingVersion, installed) > 0) {
+                    show(activity, pendingVersion, pendingUrl);
+                } else {
+                    Log.d(TAG, "dropping stale pending " + pendingVersion
+                            + ", installed=" + clean(installed));
+                    prefs.edit().remove(KEY_VERSION).remove(KEY_URL).apply();
+                }
             }
             return;
         }
@@ -212,7 +230,6 @@ final class UpdateChecker {
         running = true;
 
         final Context app = activity.getApplicationContext();
-        final String installed = installedVersion(activity);
         final int installedCode = installedCode(activity);
         userAgent = "Dialer-Android/" + (TextUtils.isEmpty(installed) ? "?" : installed);
         Log.d(TAG, "check start, installed=" + installed + " (" + installedCode + ")");
@@ -276,6 +293,8 @@ final class UpdateChecker {
         r.installedCode = installedCode;
         r.at = System.currentTimeMillis();
 
+        r.installedClean = clean(r.installedName);
+
         String tag = null;
         String url = null;
 
@@ -304,7 +323,9 @@ final class UpdateChecker {
             }
         }
 
-        r.latest = tag == null ? "" : tag;
+        r.latestRaw = tag == null ? "" : tag;
+        // Everything that decides or displays uses the cleaned version only.
+        r.latest = clean(tag);
         r.downloadUrl = url == null ? "" : url;
         if (tag == null) {
             r.decision = "failed";
@@ -313,13 +334,13 @@ final class UpdateChecker {
                     r.error = p.source + ": " + p.error;
                 }
             }
-        } else if (compareVersions(tag, r.installedName) > 0) {
+        } else if (compareVersions(r.latest, r.installedName) > 0) {
             r.decision = "update";
         } else {
             r.decision = "none";
         }
-        Log.d(TAG, "diagnose: " + r.probes.size() + " probes, latest=" + r.latest
-                + " decision=" + r.decision);
+        Log.d(TAG, "diagnose: " + r.probes.size() + " probes, installed=" + r.installedClean
+                + " latest=" + r.latest + " decision=" + r.decision);
         return r;
     }
 
@@ -492,20 +513,11 @@ final class UpdateChecker {
                 String id = first.substring(idStart + 4, idEnd).trim();
                 int slash = id.lastIndexOf('/');
                 if (slash >= 0 && slash + 1 < id.length()) {
-                    String tag = normalize(id.substring(slash + 1));
+                    // The raw tag ("v2.3"): the download url is built from it.
+                    String tag = id.substring(slash + 1).trim();
                     if (!tag.isEmpty()) {
                         return tag;
                     }
-                }
-            }
-        }
-        int titleStart = first.indexOf("<title>");
-        if (titleStart >= 0) {
-            int titleEnd = first.indexOf("</title>", titleStart);
-            if (titleEnd > titleStart) {
-                String tag = normalize(first.substring(titleStart + 7, titleEnd));
-                if (!tag.isEmpty()) {
-                    return tag;
                 }
             }
         }
@@ -535,7 +547,7 @@ final class UpdateChecker {
 
     private static void show(final Activity activity, final String version,
                              final String downloadUrl) {
-        if (activity == null || TextUtils.isEmpty(version)) {
+        if (activity == null) {
             return;
         }
         // The dialog is built on the main thread, whoever asked for it.
@@ -543,24 +555,32 @@ final class UpdateChecker {
             activity.runOnUiThread(() -> show(activity, version, downloadUrl));
             return;
         }
-        if (TextUtils.equals(version, shownVersion)
+        final String latest = clean(version);
+        final String installed = installedVersion(activity);
+        final String installedClean = clean(installed);
+        // The last word on whether this dialog is allowed: a tag like "v2.3"
+        // against an installed "2.3" is the same version, not an update.
+        if (TextUtils.isEmpty(latest) || compareVersions(latest, installedClean) <= 0) {
+            Log.d(TAG, "no dialog: installed=" + installedClean + " latest=" + latest);
+            return;
+        }
+        if (TextUtils.equals(latest, shownVersion)
                 || activity.isFinishing() || activity.isDestroyed()) {
             return;
         }
-        shownVersion = version;
-        Log.d(TAG, "showing update dialog for " + version + " -> " + downloadUrl);
-        final String installed = installedVersion(activity);
+        shownVersion = latest;
+        Log.d(TAG, "showing update dialog for " + latest + " -> " + downloadUrl);
         AlertDialog.Builder b = new AlertDialog.Builder(activity);
-        b.setTitle("في نسخة جديدة " + version);
+        b.setTitle("في نسخة جديدة " + latest);
         b.setMessage("التطبيق محتاج تحديث عشان يكمّل.\n\n"
-                + "النسخة المثبتة: " + (TextUtils.isEmpty(installed) ? "؟" : installed) + "\n"
-                + "النسخة الجديدة: " + version);
+                + "النسخة المثبتة: " + (TextUtils.isEmpty(installedClean) ? "؟" : installedClean) + "\n"
+                + "النسخة الجديدة: " + latest);
         b.setCancelable(false);
         b.setPositiveButton("نزّل وثبّت", new DialogInterface.OnClickListener() {
             @Override
             public void onClick(DialogInterface dialog, int which) {
-                Log.d(TAG, "update accepted, installing " + version + " from " + downloadUrl);
-                UpdateInstaller.start(activity, version, downloadUrl);
+                Log.d(TAG, "update accepted, installing " + latest + " from " + downloadUrl);
+                UpdateInstaller.start(activity, latest, downloadUrl);
             }
         });
         b.setNegativeButton("إغلاق التطبيق", new DialogInterface.OnClickListener() {
@@ -604,15 +624,33 @@ final class UpdateChecker {
         }
     }
 
-    private static String normalize(String tag) {
-        if (tag == null) {
+    /**
+     * The one cleaning step for every version string in the app: a leading v/V
+     * is dropped, a suffix such as -beta or +build is cut away, and only the
+     * dotted numbers are kept ("v2.3", "2.3-beta", "Dialer v2.3" → "2.3").
+     * Comparison, storage, the dialog and the diagnostic all use this.
+     */
+    static String clean(String version) {
+        if (version == null) {
             return "";
         }
-        String v = tag.trim();
-        if (v.startsWith("v") || v.startsWith("V")) {
-            v = v.substring(1);
+        String v = version.trim();
+        if (v.isEmpty()) {
+            return "";
         }
-        return v.trim();
+        if (v.startsWith("v") || v.startsWith("V")) {
+            v = v.substring(1).trim();
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("[0-9]+(?:\\.[0-9]+)*").matcher(v);
+        if (!m.find()) {
+            return "";
+        }
+        return m.group();
+    }
+
+    private static String normalize(String tag) {
+        return clean(tag);
     }
 
     static int compareVersions(String a, String b) {
@@ -630,7 +668,7 @@ final class UpdateChecker {
     }
 
     private static int[] parts(String version) {
-        String v = normalize(version).replaceAll("[^0-9.]", "");
+        String v = clean(version);
         if (v.isEmpty()) {
             return new int[0];
         }
