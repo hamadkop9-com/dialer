@@ -2,8 +2,10 @@ package com.hamada.dialer;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.text.TextUtils;
 
@@ -20,54 +22,106 @@ import java.util.Locale;
 /**
  * Forced update check.
  *
- * On launch the app asks GitHub for the repository's latest release. When its
- * tag names a newer version than the installed one, a dialog that cannot be
- * dismissed offers the new APK or closing the app.
+ * The fast path asks GitHub for the /releases/latest page without following the
+ * redirect and reads the tag out of the Location header. That is a couple of
+ * hundred bytes with no JSON to parse, so the answer arrives in well under a
+ * second. If the header is missing, the JSON API is used as a fallback.
  *
- * Everything runs on a worker thread with short timeouts, and every failure
- * (offline, slow network, bad JSON, no APK asset) is swallowed so the app always
- * keeps working. Uses only HttpURLConnection and org.json, both in the platform.
+ * Everything runs on a worker thread with short timeouts, the result is cached
+ * for ten minutes, and every failure is swallowed so the app never waits on it.
  */
 final class UpdateChecker {
 
-    private static final String LATEST_RELEASE =
+    private static final String LATEST_PAGE =
+            "https://github.com/hamadkop9-com/dialer/releases/latest";
+    private static final String API =
             "https://api.github.com/repos/hamadkop9-com/dialer/releases/latest";
-    private static final int TIMEOUT_MS = 8000;
+    private static final String DOWNLOAD_BASE =
+            "https://github.com/hamadkop9-com/dialer/releases/download/";
+    private static final String APK_NAME = "app-release.apk";
 
-    /** The check runs once per app process, not once per activity recreation. */
-    private static volatile boolean alreadyChecked = false;
+    private static final int CONNECT_TIMEOUT_MS = 3000;
+    private static final int READ_TIMEOUT_MS = 4000;
+    private static final long MIN_GAP_MS = 10 * 60 * 1000L;
+
+    private static final String PREFS = "dialer_update";
+    private static final String KEY_TIME = "last_check";
+    private static final String KEY_VERSION = "pending_version";
+    private static final String KEY_URL = "pending_url";
+
+    private static volatile boolean running = false;
+    private static volatile boolean dialogShown = false;
 
     private UpdateChecker() {
     }
 
     static void check(final Activity activity) {
-        if (alreadyChecked) {
+        if (dialogShown) {
             return;
         }
-        alreadyChecked = true;
+        SharedPreferences prefs =
+                activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        long last = prefs.getLong(KEY_TIME, 0L);
+        String pendingVersion = prefs.getString(KEY_VERSION, "");
+        String pendingUrl = prefs.getString(KEY_URL, "");
 
-        Thread worker = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                Release release;
+        // A check from the last ten minutes still stands: reuse its answer
+        // instead of asking GitHub again.
+        if (System.currentTimeMillis() - last < MIN_GAP_MS) {
+            if (!TextUtils.isEmpty(pendingVersion)) {
+                show(activity, pendingVersion, pendingUrl);
+            }
+            return;
+        }
+        if (running) {
+            return;
+        }
+        running = true;
+
+        final String installed = installedVersion(activity);
+        Thread worker = new Thread(() -> {
+            String version = null;
+            String downloadUrl = null;
+            boolean answered = false;
+            try {
+                version = tagFromRedirect();
+                if (version != null) {
+                    answered = true;
+                    downloadUrl = DOWNLOAD_BASE + version + "/" + APK_NAME;
+                }
+            } catch (Throwable ignored) {
+                // no network: fall through to the API attempt
+            }
+            if (version == null) {
                 try {
-                    release = fetchLatest();
-                } catch (Throwable t) {
-                    return; // no network or the API refused: carry on as usual
-                }
-                if (release == null || TextUtils.isEmpty(release.version)) {
-                    return;
-                }
-                String installed = installedVersion(activity);
-                if (compareVersions(release.version, installed) <= 0) {
-                    return;
-                }
-                activity.runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        show(activity, release, installed);
+                    String[] api = fetchFromApi();
+                    if (api != null) {
+                        version = api[0];
+                        downloadUrl = api[1];
+                        answered = true;
                     }
-                });
+                } catch (Throwable ignored) {
+                    // still nothing: stay quiet and try again on the next resume
+                }
+            }
+
+            final String foundVersion = version;
+            final String foundUrl = downloadUrl;
+            final boolean newer = version != null
+                    && compareVersions(version, installed) > 0;
+
+            SharedPreferences.Editor editor = prefs.edit();
+            if (answered) {
+                editor.putLong(KEY_TIME, System.currentTimeMillis());
+                editor.putString(KEY_VERSION, newer ? version : "");
+                editor.putString(KEY_URL, newer ? downloadUrl : "");
+            }
+            editor.apply();
+            running = false;
+
+            if (newer) {
+                activity.runOnUiThread(() ->
+                        show(activity, foundVersion, foundUrl));
             }
         }, "update-check");
         worker.setDaemon(true);
@@ -76,20 +130,69 @@ final class UpdateChecker {
 
     // ---- network ------------------------------------------------------------
 
-    private static Release fetchLatest() throws Exception {
+    /**
+     * Asks for /releases/latest without following the redirect and pulls the tag
+     * out of Location, e.g. .../releases/tag/v1.8 → "v1.8".
+     */
+    private static String tagFromRedirect() throws Exception {
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(LATEST_RELEASE).openConnection();
-            conn.setConnectTimeout(TIMEOUT_MS);
-            conn.setReadTimeout(TIMEOUT_MS);
+            conn = (HttpURLConnection) new URL(LATEST_PAGE).openConnection();
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("GET");
-            // GitHub rejects requests without a User-Agent.
+            conn.setRequestProperty("User-Agent", "Dialer-Android");
+            int code = conn.getResponseCode();
+            if (code < 300 || code >= 400) {
+                return null;
+            }
+            return tagFromLocation(conn.getHeaderField("Location"));
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private static String tagFromLocation(String location) {
+        if (location == null) {
+            return null;
+        }
+        int i = location.indexOf("/releases/tag/");
+        if (i < 0) {
+            return null;
+        }
+        String tag = location.substring(i + "/releases/tag/".length());
+        int cut = tag.indexOf('?');
+        if (cut >= 0) {
+            tag = tag.substring(0, cut);
+        }
+        cut = tag.indexOf('#');
+        if (cut >= 0) {
+            tag = tag.substring(0, cut);
+        }
+        cut = tag.indexOf('/');
+        if (cut >= 0) {
+            tag = tag.substring(0, cut);
+        }
+        tag = tag.trim();
+        return tag.isEmpty() ? null : tag;
+    }
+
+    /** {version, apkUrl} from the JSON API, or null. */
+    private static String[] fetchFromApi() throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(API).openConnection();
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setRequestMethod("GET");
             conn.setRequestProperty("User-Agent", "Dialer-Android");
             conn.setRequestProperty("Accept", "application/vnd.github+json");
             if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
                 return null;
             }
-
             StringBuilder body = new StringBuilder();
             try (BufferedReader in = new BufferedReader(new InputStreamReader(
                     conn.getInputStream(), StandardCharsets.UTF_8))) {
@@ -98,13 +201,11 @@ final class UpdateChecker {
                     body.append(line);
                 }
             }
-
             JSONObject json = new JSONObject(body.toString());
             String version = normalize(json.optString("tag_name", ""));
             if (version.isEmpty()) {
                 return null;
             }
-
             String apkUrl = null;
             JSONArray assets = json.optJSONArray("assets");
             if (assets != null) {
@@ -115,23 +216,21 @@ final class UpdateChecker {
                     }
                     String name = asset.optString("name", "");
                     String url = asset.optString("browser_download_url", "");
-                    if (url.isEmpty()
-                            || !name.toLowerCase(Locale.ROOT).endsWith(".apk")) {
+                    if (url.isEmpty() || !name.toLowerCase(Locale.ROOT).endsWith(".apk")) {
                         continue;
                     }
-                    if (apkUrl == null || "app-release.apk".equalsIgnoreCase(name)) {
+                    if (apkUrl == null || APK_NAME.equalsIgnoreCase(name)) {
                         apkUrl = url;
                     }
                 }
             }
             if (apkUrl == null || apkUrl.isEmpty()) {
-                // No APK attached: send the user to the release page instead.
                 apkUrl = json.optString("html_url", "");
             }
             if (apkUrl.isEmpty()) {
                 return null;
             }
-            return new Release(version, apkUrl);
+            return new String[]{version, apkUrl};
         } finally {
             if (conn != null) {
                 conn.disconnect();
@@ -141,21 +240,23 @@ final class UpdateChecker {
 
     // ---- dialog -------------------------------------------------------------
 
-    private static void show(final Activity activity, final Release release,
-                             final String installed) {
-        if (activity.isFinishing() || activity.isDestroyed()) {
+    private static void show(final Activity activity, final String version,
+                             final String downloadUrl) {
+        if (dialogShown || activity.isFinishing() || activity.isDestroyed()) {
             return;
         }
+        dialogShown = true;
+        final String installed = installedVersion(activity);
         AlertDialog.Builder b = new AlertDialog.Builder(activity);
-        b.setTitle("في نسخة جديدة " + release.version);
+        b.setTitle("في نسخة جديدة " + version);
         b.setMessage("التطبيق محتاج تحديث عشان يكمّل.\n\n"
                 + "النسخة المثبتة: " + (TextUtils.isEmpty(installed) ? "؟" : installed) + "\n"
-                + "النسخة الجديدة: " + release.version);
+                + "النسخة الجديدة: " + version);
         b.setCancelable(false);
         b.setPositiveButton("نزّل النسخة الجديدة", new DialogInterface.OnClickListener() {
             @Override
             public void onClick(DialogInterface dialog, int which) {
-                openBrowser(activity, release.downloadUrl);
+                openBrowser(activity, downloadUrl);
             }
         });
         b.setNegativeButton("إغلاق التطبيق", new DialogInterface.OnClickListener() {
@@ -175,7 +276,6 @@ final class UpdateChecker {
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             activity.startActivity(i);
         } catch (Exception ignored) {
-            // No browser on the device; the user can still close the app.
         }
     }
 
@@ -231,15 +331,5 @@ final class UpdateChecker {
             }
         }
         return out;
-    }
-
-    private static final class Release {
-        final String version;
-        final String downloadUrl;
-
-        Release(String version, String downloadUrl) {
-            this.version = version;
-            this.downloadUrl = downloadUrl;
-        }
     }
 }

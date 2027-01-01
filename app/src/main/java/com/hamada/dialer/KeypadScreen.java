@@ -24,6 +24,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.AbsListView;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
@@ -69,6 +70,7 @@ public class KeypadScreen {
     private final TextView display;
     private final TextView hint;
     private final EditText nameSearch;
+    private final LinearLayout keypadBlock;
     private final TextView emptyView;
     private final ListView results;
     private final ResultAdapter adapter;
@@ -99,6 +101,66 @@ public class KeypadScreen {
         int p = Ui.dp(ctx, 12);
         root.setPadding(p, p, p, p);
 
+        // Name search sits on its own thin line at the very top. Keeping it out
+        // of the number card is what stops the soft keyboard from squeezing the
+        // card and the last keypad row off the screen.
+        LinearLayout searchRow = new LinearLayout(ctx);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams searchRowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        searchRowLp.bottomMargin = Ui.dp(ctx, 8);
+
+        nameSearch = new EditText(ctx);
+        nameSearch.setHint("ابحث بالاسم");
+        nameSearch.setHintTextColor(Ui.DIM);
+        nameSearch.setTextColor(Ui.TEXT);
+        nameSearch.setTextSize(14);
+        nameSearch.setSingleLine(true);
+        nameSearch.setInputType(InputType.TYPE_CLASS_TEXT);
+        nameSearch.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        nameSearch.setBackground(Ui.glow(ctx, Ui.CARD_INNER, Ui.alpha(Ui.NEON, 0x88), 14, 1f));
+        nameSearch.setPadding(Ui.dp(ctx, 14), Ui.dp(ctx, 8), Ui.dp(ctx, 14), Ui.dp(ctx, 8));
+        nameSearch.setGravity(Gravity.RIGHT);
+        nameSearch.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+        nameSearch.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        nameSearch.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+                scheduleSearch();
+                updateKeypadVisibility();
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+            }
+        });
+        nameSearch.setOnFocusChangeListener((v, hasFocus) -> updateKeypadVisibility());
+        nameSearch.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+                hideKeyboard();
+                return true;
+            }
+            return false;
+        });
+        searchRow.addView(nameSearch);
+
+        TextView clearSearch = Ui.label(ctx, "✕", 16, Ui.DIM);
+        clearSearch.setGravity(Gravity.CENTER);
+        clearSearch.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 6), Ui.dp(ctx, 2), Ui.dp(ctx, 6));
+        clearSearch.setOnClickListener(v -> {
+            nameSearch.setText("");
+            hideKeyboard();
+        });
+        searchRow.addView(clearSearch);
+        root.addView(searchRow, searchRowLp);
+
         LinearLayout displayCard = new LinearLayout(ctx);
         displayCard.setOrientation(LinearLayout.VERTICAL);
         displayCard.setGravity(Gravity.CENTER);
@@ -116,40 +178,6 @@ public class KeypadScreen {
         displayBlock.setPadding(Ui.dp(ctx, 8), Ui.dp(ctx, 14), Ui.dp(ctx, 8), Ui.dp(ctx, 6));
         displayBlock.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        // A real text field for searching by name; the keypad keeps filling the
-        // number line underneath it.
-        nameSearch = new EditText(ctx);
-        nameSearch.setHint("ابحث بالاسم");
-        nameSearch.setHintTextColor(Ui.DIM);
-        nameSearch.setTextColor(Ui.TEXT);
-        nameSearch.setTextSize(14);
-        nameSearch.setSingleLine(true);
-        nameSearch.setInputType(InputType.TYPE_CLASS_TEXT);
-        nameSearch.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
-        nameSearch.setBackground(Ui.glow(ctx, Ui.CARD_INNER, Ui.alpha(Ui.NEON, 0x88), 14, 1f));
-        nameSearch.setPadding(Ui.dp(ctx, 14), Ui.dp(ctx, 9), Ui.dp(ctx, 14), Ui.dp(ctx, 9));
-        nameSearch.setGravity(Gravity.RIGHT);
-        nameSearch.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
-        nameSearch.addTextChangedListener(new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
-            }
-
-            @Override
-            public void onTextChanged(CharSequence s, int a, int b, int c) {
-                scheduleSearch();
-            }
-
-            @Override
-            public void afterTextChanged(Editable s) {
-            }
-        });
-        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        searchLp.bottomMargin = Ui.dp(ctx, 10);
-        displayBlock.addView(nameSearch, searchLp);
 
         display = Ui.label(ctx, "", 34, Ui.TEXT);
         display.setGravity(Gravity.CENTER);
@@ -213,6 +241,10 @@ public class KeypadScreen {
         // The grid reads 1-2-3 from left to right even though the screen is RTL:
         // each row is pinned to LTR so the digits are not mirrored, while the
         // rest of the keypad (display card, bottom row) keeps the screen direction.
+        // The whole grid lives in one block so it can step aside as a unit while
+        // the name search has the keyboard.
+        keypadBlock = new LinearLayout(ctx);
+        keypadBlock.setOrientation(LinearLayout.VERTICAL);
         for (int r = 0; r < 4; r++) {
             LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.HORIZONTAL);
@@ -220,8 +252,11 @@ public class KeypadScreen {
             for (int c = 0; c < 3; c++) {
                 row.addView(keyCell(keys[r * 3 + c][0], keys[r * 3 + c][1]));
             }
-            root.addView(row);
+            keypadBlock.addView(row);
         }
+        root.addView(keypadBlock, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
 
         LinearLayout bottom = new LinearLayout(ctx);
         bottom.setOrientation(LinearLayout.HORIZONTAL);
@@ -405,6 +440,33 @@ public class KeypadScreen {
     }
 
     // ---- search -------------------------------------------------------------
+
+    /**
+     * While the name field has the keyboard (focused, or holding text) the grid
+     * is hidden, so the number card and the results always have the whole
+     * screen. As soon as the field is closed or emptied the grid comes back.
+     */
+    private void updateKeypadVisibility() {
+        if (keypadBlock == null) {
+            return;
+        }
+        boolean searching = nameSearch.hasFocus()
+                || !nameSearch.getText().toString().trim().isEmpty();
+        keypadBlock.setVisibility(searching ? View.GONE : View.VISIBLE);
+    }
+
+    private void hideKeyboard() {
+        try {
+            InputMethodManager imm = (InputMethodManager)
+                    ctx.getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(nameSearch.getWindowToken(), 0);
+            }
+        } catch (Exception ignored) {
+        }
+        nameSearch.clearFocus();
+        updateKeypadVisibility();
+    }
 
     private void scheduleSearch() {
         handler.removeCallbacks(searchTask);

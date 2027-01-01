@@ -30,6 +30,7 @@ import androidx.core.content.ContextCompat;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -309,6 +310,7 @@ public class MessagesScreen {
     }
 
     private void loadMessages(final long threadId) {
+        final String address = openAddress;
         new Thread(() -> {
             List<Message> found = new ArrayList<>();
             try (Cursor c = ctx.getContentResolver().query(SMS,
@@ -324,6 +326,27 @@ public class MessagesScreen {
                 }
             } catch (Exception ignored) {
             }
+            // Add the copies this app kept of what it sent, since a phone only
+            // stores outgoing SMS for the default messaging app.
+            for (String[] local : SentSms.forAddress(ctx, address)) {
+                long date = 0;
+                try {
+                    date = Long.parseLong(local[0]);
+                } catch (Exception ignored) {
+                }
+                String body = local[1];
+                boolean duplicate = false;
+                for (Message m : found) {
+                    if (m.outgoing && m.date == date && m.body.equals(body)) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) {
+                    found.add(new Message(body, date, true));
+                }
+            }
+            Collections.sort(found, (a, b) -> Long.compare(a.date, b.date));
             final List<Message> ready = found;
             handler.post(() -> {
                 if (threadId != openThreadId) {
@@ -393,7 +416,9 @@ public class MessagesScreen {
             ArrayList<String> parts = manager.divideMessage(text);
             manager.sendMultipartTextMessage(openAddress, null, parts, null, null);
             composer.setText("");
-            messages.add(new Message(text, System.currentTimeMillis(), true));
+            long now = System.currentTimeMillis();
+            SentSms.add(ctx, openAddress, text, now);
+            messages.add(new Message(text, now, true));
             messageAdapter.notifyDataSetChanged();
             scrollToBottom();
         } catch (Exception e) {

@@ -121,6 +121,9 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         firstResume = false;
+        // Cheap update probe on every resume; it is throttled to once every ten
+        // minutes and never touches the main thread.
+        UpdateChecker.check(this);
     }
 
     @Override
