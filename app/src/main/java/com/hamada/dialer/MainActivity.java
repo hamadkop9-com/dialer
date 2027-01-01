@@ -11,6 +11,7 @@ import android.telecom.TelecomManager;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -35,6 +36,8 @@ public class MainActivity extends AppCompatActivity {
     private KeypadScreen keypad;
     private ContactsScreen contacts;
     private TextView[] tabs;
+    private View[] tabBars;
+    private ImageView star;
     private int current = 0;
 
     @Override
@@ -44,35 +47,49 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Ui.BG);
+        // The whole UI is Arabic, so the layout direction is fixed to RTL and
+        // does not flip on an English-locale device.
+        root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
 
         content = new FrameLayout(this);
         root.addView(content, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.VERTICAL);
+
+        View hairline = new View(this);
+        hairline.setBackgroundColor(Ui.alpha(Ui.NEON, 0x26));
+        bottom.addView(hairline, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
+
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackgroundColor(Ui.SURFACE);
         int p = Ui.dp(this, 6);
         bar.setPadding(p, p, p, p);
 
         tabs = new TextView[3];
-        tabs[0] = tabButton("السجل", 0);
-        tabs[1] = tabButton("الأرقام", 1);
-        tabs[2] = tabButton("جهات", 2);
-        bar.addView(tabs[0]);
-        bar.addView(tabs[1]);
-        bar.addView(tabs[2]);
+        tabBars = new View[3];
+        tabs[0] = tabButton(bar, "السجل", 0);
+        tabs[1] = tabButton(bar, "الأرقام", 1);
+        tabs[2] = tabButton(bar, "جهات", 2);
 
-        TextView star = new TextView(this);
-        star.setText("★");
-        star.setTextSize(16);
-        star.setTextColor(Ui.DIM);
-        int sp = Ui.dp(this, 10);
-        star.setPadding(sp, sp, sp, sp);
-        star.setOnClickListener(v -> requestDefault());
-        bar.addView(star);
+        FrameLayout starBox = new FrameLayout(this);
+        starBox.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        star = new ImageView(this);
+        star.setImageDrawable(Glyphs.make(Glyphs.STAR, Ui.DIM));
+        star.setLayoutParams(new FrameLayout.LayoutParams(
+                Ui.dp(this, 22), Ui.dp(this, 22), Gravity.CENTER));
+        starBox.addView(star);
+        starBox.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 12));
+        starBox.setOnClickListener(v -> requestDefault());
+        bar.addView(starBox);
 
-        root.addView(bar);
+        bottom.addView(bar);
+        root.addView(bottom);
         setContentView(root);
 
         logScreen = new CallLogScreen(this);
@@ -104,19 +121,37 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private TextView tabButton(String label, final int index) {
+    /** A bottom tab: label with a glowing underline while it is the active one. */
+    private TextView tabButton(LinearLayout bar, String label, final int index) {
+        LinearLayout item = new LinearLayout(this);
+        item.setOrientation(LinearLayout.VERTICAL);
+        item.setGravity(Gravity.CENTER);
+        item.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 6));
+        item.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
         TextView t = new TextView(this);
         t.setText(label);
         t.setTextSize(14);
         t.setGravity(Gravity.CENTER);
-        int pad = Ui.dp(this, 12);
-        t.setPadding(pad, pad, pad, pad);
-        t.setLayoutParams(new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        t.setOnClickListener(v -> {
+
+        View underline = new View(this);
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 46), Ui.dp(this, 3));
+        ulp.topMargin = Ui.dp(this, 6);
+        underline.setLayoutParams(ulp);
+        underline.setBackground(Ui.underline(this, Ui.NEON));
+        underline.setVisibility(View.INVISIBLE);
+
+        item.addView(t);
+        item.addView(underline);
+        item.setOnClickListener(v -> {
             Fx.tick();
             show(index);
         });
+
+        tabBars[index] = underline;
+        bar.addView(item);
         return t;
     }
 
@@ -135,8 +170,11 @@ public class MainActivity extends AppCompatActivity {
         }
         content.addView(v);
         for (int i = 0; i < tabs.length; i++) {
-            tabs[i].setTextColor(i == index ? Ui.NEON : Ui.DIM);
+            boolean active = i == index;
+            tabs[i].setTextColor(active ? Ui.NEON : Ui.DIM);
+            tabBars[i].setVisibility(active ? View.VISIBLE : View.INVISIBLE);
         }
+        star.setImageDrawable(Glyphs.make(Glyphs.STAR, Ui.DIM));
     }
 
     private void askPerms() {

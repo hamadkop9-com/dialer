@@ -5,7 +5,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
-import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.provider.CallLog;
 import android.text.Editable;
@@ -20,6 +22,8 @@ import android.view.animation.LayoutAnimationController;
 import android.view.animation.TranslateAnimation;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
@@ -29,16 +33,27 @@ import androidx.core.content.ContextCompat;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
+/**
+ * Call log screen.
+ *
+ * Visual language (see the reference mock-up): rounded navy cards with a thin
+ * glowing rim in the call-type colour, a thick colour stripe on the start edge,
+ * a glowing icon ring, a glowing summary card on top, a floating command bar
+ * over the list, and a date/time stack next to the chevron.
+ */
 public class CallLogScreen {
 
     private static final int ID_ACCENT = 1;
-    private static final int ID_BADGE = 2;
+    private static final int ID_ICON = 2;
     private static final int ID_NAME = 3;
-    private static final int ID_DATE = 4;
-    private static final int ID_TIME = 5;
+    private static final int ID_NUMBER = 4;
+    private static final int ID_DATE = 5;
+    private static final int ID_TIME = 6;
 
     private final Context ctx;
     private final LinearLayout root;
@@ -49,20 +64,22 @@ public class CallLogScreen {
     private final TextView[] pills = new TextView[4];
     private final List<Row> all = new ArrayList<>();
     private final List<Row> shown = new ArrayList<>();
+    private final Map<Integer, Drawable> cardBacks = new HashMap<>();
+    private final Map<Integer, Drawable> rings = new HashMap<>();
     private final RowAdapter adapter;
     private int filter = -1;
     private String query = "";
 
     private static class Row {
-        final String who;
+        final String name;
         final String number;
         final String date;
         final String time;
         final long dur;
         final int type;
 
-        Row(String who, String number, String date, String time, long dur, int type) {
-            this.who = who;
+        Row(String name, String number, String date, String time, long dur, int type) {
+            this.name = name;
             this.number = number;
             this.date = date;
             this.time = time;
@@ -76,51 +93,60 @@ public class CallLogScreen {
         root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Ui.BG);
+        root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
 
-        LinearLayout bar = new LinearLayout(ctx);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        int bp = Ui.dp(ctx, 8);
-        bar.setPadding(bp, Ui.dp(ctx, 12), bp, Ui.dp(ctx, 8));
-        pills[0] = pill(bar, "▦", "الكل", -1);
-        pills[1] = pill(bar, "↗", "صادرة", CallLog.Calls.OUTGOING_TYPE);
-        pills[2] = pill(bar, "↙", "واردة", CallLog.Calls.INCOMING_TYPE);
-        pills[3] = pill(bar, "✖", "فايتة", CallLog.Calls.MISSED_TYPE);
-        root.addView(bar);
-
+        // ---- summary card: count on the right, glowing phone on the left ----
         LinearLayout head = new LinearLayout(ctx);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setBackground(Ui.round(ctx, Ui.CARD, Ui.NEON, 18));
-        int hp = Ui.dp(ctx, 14);
+        head.setBackground(Ui.glow(ctx, Ui.CARD, Ui.NEON, 24, 1.3f));
+        int hp = Ui.dp(ctx, 18);
         head.setPadding(hp, hp, hp, hp);
+        head.setMinimumHeight(Ui.dp(ctx, 68));
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        hlp.setMargins(Ui.dp(ctx, 12), 0, Ui.dp(ctx, 12), Ui.dp(ctx, 8));
+        hlp.setMargins(Ui.dp(ctx, 12), Ui.dp(ctx, 10), Ui.dp(ctx, 12), Ui.dp(ctx, 10));
         head.setLayoutParams(hlp);
 
-        countView = Ui.label(ctx, "—", 16, Ui.TEXT);
+        countView = Ui.label(ctx, "—", 18, Ui.TEXT);
+        countView.setTypeface(Typeface.DEFAULT_BOLD);
         countView.setLayoutParams(new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        countView.setGravity(Gravity.END);
-        TextView phoneIcon = Ui.label(ctx, "✆", 20, Ui.NEON);
-        phoneIcon.setPadding(Ui.dp(ctx, 10), 0, 0, 0);
+        countView.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+
+        ImageView phoneIcon = new ImageView(ctx);
+        phoneIcon.setImageDrawable(Glyphs.glow(Glyphs.CALL, Ui.NEON));
+        phoneIcon.setLayoutParams(new LinearLayout.LayoutParams(
+                Ui.dp(ctx, 28), Ui.dp(ctx, 28)));
+
         head.addView(countView);
         head.addView(phoneIcon);
         root.addView(head);
 
+        // ---- filters (kept from the previous build) ----
+        LinearLayout bar = new LinearLayout(ctx);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setPadding(Ui.dp(ctx, 12), 0, Ui.dp(ctx, 12), Ui.dp(ctx, 4));
+        pills[0] = pill(bar, "الكل", -1);
+        pills[1] = pill(bar, "صادرة", CallLog.Calls.OUTGOING_TYPE);
+        pills[2] = pill(bar, "واردة", CallLog.Calls.INCOMING_TYPE);
+        pills[3] = pill(bar, "فايتة", CallLog.Calls.MISSED_TYPE);
+        root.addView(bar);
+
+        // ---- search field ----
         searchBar = new LinearLayout(ctx);
         searchBar.setOrientation(LinearLayout.HORIZONTAL);
         searchBar.setVisibility(View.GONE);
-        searchBar.setPadding(Ui.dp(ctx, 12), 0, Ui.dp(ctx, 12), Ui.dp(ctx, 8));
+        searchBar.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 4), Ui.dp(ctx, 12), Ui.dp(ctx, 6));
         searchInput = new EditText(ctx);
         searchInput.setHint("دوّر على اسم أو رقم");
         searchInput.setHintTextColor(Ui.DIM);
         searchInput.setTextColor(Ui.TEXT);
         searchInput.setTextSize(14);
         searchInput.setSingleLine(true);
-        searchInput.setBackground(Ui.round(ctx, Ui.CARD, Ui.LINE, 14));
-        searchInput.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 8), Ui.dp(ctx, 12), Ui.dp(ctx, 8));
+        searchInput.setBackground(Ui.glow(ctx, Ui.CARD_INNER, Ui.NEON, 16, 1f));
+        searchInput.setPadding(Ui.dp(ctx, 14), Ui.dp(ctx, 10), Ui.dp(ctx, 14), Ui.dp(ctx, 10));
         searchInput.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -142,12 +168,16 @@ public class CallLogScreen {
         searchBar.addView(searchInput);
         root.addView(searchBar);
 
+        // ---- list + floating command bar ----
+        FrameLayout stack = new FrameLayout(ctx);
+
         list = new ListView(ctx);
         list.setDivider(null);
         list.setDividerHeight(0);
         list.setBackgroundColor(Ui.BG);
-        list.setPadding(0, 0, 0, Ui.dp(ctx, 6));
         list.setClipToPadding(false);
+        list.setSelector(new ColorDrawable(0x00000000));
+        list.setPadding(0, Ui.dp(ctx, 4), 0, Ui.dp(ctx, 100));
         adapter = new RowAdapter();
         list.setAdapter(adapter);
         list.setLayoutAnimation(rowAnimation());
@@ -164,18 +194,38 @@ public class CallLogScreen {
                 ctx.startActivity(i);
             }
         });
-        root.addView(list, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        stack.addView(list, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
 
-        LinearLayout bottom = new LinearLayout(ctx);
-        bottom.setOrientation(LinearLayout.HORIZONTAL);
-        bottom.setBackgroundColor(Ui.SURFACE);
-        int bbp = Ui.dp(ctx, 6);
-        bottom.setPadding(bbp, bbp, bbp, bbp);
-        bottom.addView(bottomItem("⟳", "تحديث", this::load));
-        bottom.addView(bottomItem("⌕", "بحث", this::toggleSearch));
-        bottom.addView(bottomItem("⋮", "المزيد", this::showAbout));
-        root.addView(bottom);
+        LinearLayout floatBar = new LinearLayout(ctx);
+        floatBar.setOrientation(LinearLayout.HORIZONTAL);
+        floatBar.setGravity(Gravity.CENTER_VERTICAL);
+        floatBar.setPadding(Ui.dp(ctx, 6), Ui.dp(ctx, 6), Ui.dp(ctx, 6), Ui.dp(ctx, 6));
+        floatBar.setBackground(Ui.glow(ctx, Ui.alpha(Ui.SURFACE, 0xF2), Ui.alpha(Ui.NEON, 0x66), 26, 1f));
+        floatBar.addView(floatButton(Glyphs.REFRESH, "تحديث", this::load));
+        floatBar.addView(floatButton(Glyphs.SEARCH, "بحث", this::toggleSearch));
+        floatBar.addView(floatButton(Glyphs.MORE, "المزيد", this::showAbout));
+
+        FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        flp.gravity = Gravity.BOTTOM;
+        flp.setMargins(Ui.dp(ctx, 12), 0, Ui.dp(ctx, 12), Ui.dp(ctx, 14));
+        floatBar.setLayoutParams(flp);
+        stack.addView(floatBar);
+
+        // Keep the last row fully visible above the floating bar.
+        floatBar.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int wanted = v.getHeight() + Ui.dp(ctx, 34);
+            if (list.getPaddingBottom() != wanted) {
+                list.setPadding(list.getPaddingLeft(), list.getPaddingTop(),
+                        list.getPaddingRight(), wanted);
+            }
+        });
+
+        root.addView(stack, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         paintPills();
     }
@@ -184,12 +234,12 @@ public class CallLogScreen {
         return root;
     }
 
-    private TextView pill(LinearLayout bar, String icon, String label, int type) {
+    private TextView pill(LinearLayout bar, String label, int type) {
         TextView t = new TextView(ctx);
-        t.setText(icon + "  " + label);
-        t.setTextSize(13);
+        t.setText(label);
+        t.setTextSize(12);
         t.setGravity(Gravity.CENTER);
-        t.setPadding(0, Ui.dp(ctx, 10), 0, Ui.dp(ctx, 10));
+        t.setPadding(0, Ui.dp(ctx, 8), 0, Ui.dp(ctx, 8));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         int m = Ui.dp(ctx, 4);
@@ -210,32 +260,42 @@ public class CallLogScreen {
         for (int i = 0; i < pills.length; i++) {
             boolean active = types[i] == filter;
             pills[i].setBackground(active
-                    ? Ui.round(ctx, Ui.NEON, 0, 18)
-                    : Ui.round(ctx, Ui.CARD, 0, 18));
-            pills[i].setTextColor(active ? Ui.BG : Ui.TEXT);
+                    ? Ui.glow(ctx, Ui.alpha(Ui.NEON, 0x1A), Ui.NEON, 14, 1f)
+                    : Ui.round(ctx, 0x00000000, Ui.alpha(Ui.DIM, 0x55), 14));
+            pills[i].setTextColor(active ? Ui.NEON : Ui.DIM);
+            pills[i].setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         }
     }
 
-    private LinearLayout bottomItem(String icon, String label, Runnable action) {
-        LinearLayout item = new LinearLayout(ctx);
-        item.setOrientation(LinearLayout.VERTICAL);
-        item.setGravity(Gravity.CENTER);
-        item.setPadding(0, Ui.dp(ctx, 6), 0, Ui.dp(ctx, 6));
-        item.setLayoutParams(new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+    private View floatButton(String glyph, String label, Runnable action) {
+        LinearLayout b = new LinearLayout(ctx);
+        b.setOrientation(LinearLayout.HORIZONTAL);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 9), Ui.dp(ctx, 12), Ui.dp(ctx, 9));
+        b.setBackground(Ui.glow(ctx, Ui.CARD_INNER, Ui.alpha(Ui.NEON, 0xCC), 18, 1f));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        int m = Ui.dp(ctx, 4);
+        lp.setMargins(m, 0, m, 0);
+        b.setLayoutParams(lp);
 
-        TextView i = Ui.label(ctx, icon, 18, Ui.NEON);
-        i.setGravity(Gravity.CENTER);
-        TextView l = Ui.label(ctx, label, 11, Ui.DIM);
-        l.setGravity(Gravity.CENTER);
+        ImageView icon = new ImageView(ctx);
+        icon.setImageDrawable(Glyphs.make(glyph, Ui.NEON));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                Ui.dp(ctx, 16), Ui.dp(ctx, 16));
+        ilp.setMarginEnd(Ui.dp(ctx, 6));
+        icon.setLayoutParams(ilp);
 
-        item.addView(i);
-        item.addView(l);
-        item.setOnClickListener(v -> {
+        TextView text = Ui.label(ctx, label, 12, Ui.TEXT);
+        text.setSingleLine(true);
+
+        b.addView(icon);
+        b.addView(text);
+        b.setOnClickListener(v -> {
             Fx.tick();
             action.run();
         });
-        return item;
+        return b;
     }
 
     private void toggleSearch() {
@@ -310,11 +370,11 @@ public class CallLogScreen {
                 while (c.moveToNext() && all.size() < 500) {
                     String name = c.getString(nName);
                     String num = c.getString(nNum);
-                    String who = (name != null && !name.isEmpty())
-                            ? name
-                            : (num == null || num.isEmpty() ? "غير معروف" : num);
                     Date d = new Date(c.getLong(nDate));
-                    all.add(new Row(who, num, dayFmt.format(d), timeFmt.format(d),
+                    all.add(new Row(
+                            name == null ? "" : name.trim(),
+                            num == null ? "" : num.trim(),
+                            dayFmt.format(d), timeFmt.format(d),
                             c.getLong(nDur), c.getInt(nType)));
                 }
             }
@@ -336,7 +396,7 @@ public class CallLogScreen {
             }
             if (!query.isEmpty()) {
                 String q = query.toLowerCase(Locale.ROOT);
-                String n = r.who == null ? "" : r.who.toLowerCase(Locale.ROOT);
+                String n = r.name == null ? "" : r.name.toLowerCase(Locale.ROOT);
                 String num = r.number == null ? "" : r.number;
                 if (!n.contains(q) && !num.contains(q)) {
                     continue;
@@ -349,26 +409,11 @@ public class CallLogScreen {
         list.scheduleLayoutAnimation();
     }
 
-    private String symbol(int type) {
-        switch (type) {
-            case CallLog.Calls.OUTGOING_TYPE:
-                return "↗";
-            case CallLog.Calls.INCOMING_TYPE:
-                return "↙";
-            case CallLog.Calls.MISSED_TYPE:
-                return "✖";
-            case CallLog.Calls.REJECTED_TYPE:
-                return "⊘";
-            case CallLog.Calls.BLOCKED_TYPE:
-                return "⊘";
-            default:
-                return "·";
-        }
-    }
-
     private int colorFor(int type) {
         switch (type) {
             case CallLog.Calls.MISSED_TYPE:
+            case CallLog.Calls.REJECTED_TYPE:
+            case CallLog.Calls.BLOCKED_TYPE:
                 return Ui.RED;
             case CallLog.Calls.OUTGOING_TYPE:
                 return Ui.NEON;
@@ -377,10 +422,44 @@ public class CallLogScreen {
         }
     }
 
+    private String glyphFor(int type) {
+        switch (type) {
+            case CallLog.Calls.MISSED_TYPE:
+            case CallLog.Calls.REJECTED_TYPE:
+            case CallLog.Calls.BLOCKED_TYPE:
+                return Glyphs.MISSED;
+            case CallLog.Calls.OUTGOING_TYPE:
+                return Glyphs.OUT;
+            default:
+                return Glyphs.CALL;
+        }
+    }
+
+    private Drawable cardFor(int type) {
+        Drawable d = cardBacks.get(type);
+        if (d == null) {
+            d = Ui.glow(ctx, Ui.CARD, colorFor(type), 20, 1.2f);
+            cardBacks.put(type, d);
+        }
+        return d;
+    }
+
+    private Drawable ringFor(int type) {
+        Drawable d = rings.get(type);
+        if (d == null) {
+            d = Ui.ring(ctx, colorFor(type), 1.4f);
+            rings.put(type, d);
+        }
+        return d;
+    }
+
     private LinearLayout.LayoutParams lp(int w, int h, float weight, int start, int top,
                                          int end, int bottom) {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(w, h, weight);
-        p.setMargins(Ui.dp(ctx, start), Ui.dp(ctx, top), Ui.dp(ctx, end), Ui.dp(ctx, bottom));
+        p.setMarginStart(Ui.dp(ctx, start));
+        p.setMarginEnd(Ui.dp(ctx, end));
+        p.topMargin = Ui.dp(ctx, top);
+        p.bottomMargin = Ui.dp(ctx, bottom);
         return p;
     }
 
@@ -403,33 +482,37 @@ public class CallLogScreen {
 
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
-            LinearLayout outer;
+            LinearLayout card;
             if (convertView == null) {
-                outer = new LinearLayout(ctx);
-                outer.setOrientation(LinearLayout.VERTICAL);
-                outer.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 4), Ui.dp(ctx, 12), Ui.dp(ctx, 4));
-
-                LinearLayout card = new LinearLayout(ctx);
+                card = new LinearLayout(ctx);
                 card.setOrientation(LinearLayout.HORIZONTAL);
                 card.setGravity(Gravity.CENTER_VERTICAL);
-                card.setMinimumHeight(Ui.dp(ctx, 62));
-                card.setBackground(Ui.round(ctx, Ui.CARD, 0, 18));
-                card.setLayoutParams(new LinearLayout.LayoutParams(
+                card.setMinimumHeight(Ui.dp(ctx, 74));
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT));
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+                clp.setMargins(Ui.dp(ctx, 12), Ui.dp(ctx, 5), Ui.dp(ctx, 12), Ui.dp(ctx, 5));
+                card.setLayoutParams(clp);
 
                 View accent = new View(ctx);
                 accent.setId(ID_ACCENT);
-                accent.setLayoutParams(new LinearLayout.LayoutParams(
-                        Ui.dp(ctx, 5), LinearLayout.LayoutParams.MATCH_PARENT));
+                accent.setLayoutParams(lp(Ui.dp(ctx, 6), Ui.dp(ctx, 54), 0, 0, 0, 12, 0));
                 card.addView(accent);
 
-                TextView badge = new TextView(ctx);
-                badge.setId(ID_BADGE);
-                badge.setGravity(Gravity.CENTER);
-                badge.setTextSize(17);
-                badge.setLayoutParams(lp(Ui.dp(ctx, 40), Ui.dp(ctx, 40), 0, 12, 0, 10, 0));
-                card.addView(badge);
+                FrameLayout iconBox = new FrameLayout(ctx);
+                iconBox.setLayoutParams(new LinearLayout.LayoutParams(
+                        Ui.dp(ctx, 44), Ui.dp(ctx, 44)));
+                ImageView icon = new ImageView(ctx);
+                icon.setId(ID_ICON);
+                icon.setLayoutParams(new FrameLayout.LayoutParams(
+                        Ui.dp(ctx, 20), Ui.dp(ctx, 20), Gravity.CENTER));
+                iconBox.addView(icon);
+                card.addView(iconBox);
+
+                LinearLayout texts = new LinearLayout(ctx);
+                texts.setOrientation(LinearLayout.VERTICAL);
+                texts.setGravity(Gravity.CENTER_VERTICAL);
+                texts.setLayoutParams(lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f, 12, 0, 8, 0));
 
                 TextView name = new TextView(ctx);
                 name.setId(ID_NAME);
@@ -437,20 +520,31 @@ public class CallLogScreen {
                 name.setTextColor(Ui.TEXT);
                 name.setSingleLine(true);
                 name.setEllipsize(TextUtils.TruncateAt.END);
-                name.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-                name.setTextDirection(View.TEXT_DIRECTION_RTL);
+                name.setGravity(Gravity.START);
                 name.setLayoutParams(new LinearLayout.LayoutParams(
-                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-                card.addView(name);
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT));
 
-                View line = new View(ctx);
-                line.setBackgroundColor(Ui.LINE);
-                line.setLayoutParams(lp(Ui.dp(ctx, 1), Ui.dp(ctx, 34), 0, 10, 0, 10, 0));
-                card.addView(line);
+                TextView number = new TextView(ctx);
+                number.setId(ID_NUMBER);
+                number.setTextSize(13);
+                number.setTextColor(Ui.DIM);
+                number.setSingleLine(true);
+                number.setEllipsize(TextUtils.TruncateAt.END);
+                number.setGravity(Gravity.START);
+                number.setLayoutParams(new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT));
 
-                LinearLayout dateBox = new LinearLayout(ctx);
-                dateBox.setOrientation(LinearLayout.VERTICAL);
-                dateBox.setGravity(Gravity.CENTER);
+                texts.addView(name);
+                texts.addView(number);
+                card.addView(texts);
+
+                LinearLayout stamp = new LinearLayout(ctx);
+                stamp.setOrientation(LinearLayout.VERTICAL);
+                stamp.setGravity(Gravity.CENTER);
+                stamp.setLayoutParams(lp(LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT, 0, 0, 0, 10, 0));
 
                 TextView date = new TextView(ctx);
                 date.setId(ID_DATE);
@@ -464,43 +558,47 @@ public class CallLogScreen {
                 time.setTextColor(Ui.DIM);
                 time.setGravity(Gravity.CENTER);
 
-                dateBox.addView(date);
-                dateBox.addView(time);
-                card.addView(dateBox);
+                stamp.addView(date);
+                stamp.addView(time);
+                card.addView(stamp);
 
-                TextView chev = Ui.label(ctx, "›", 22, Ui.NEON);
-                chev.setLayoutParams(lp(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT, 0, 10, 0, 12, 0));
+                ImageView chev = new ImageView(ctx);
+                chev.setImageDrawable(Glyphs.make(Glyphs.CHEVRON, Ui.NEON));
+                chev.setLayoutParams(lp(Ui.dp(ctx, 20), Ui.dp(ctx, 20), 0, 0, 0, 8, 0));
                 card.addView(chev);
-
-                outer.addView(card);
             } else {
-                outer = (LinearLayout) convertView;
+                card = (LinearLayout) convertView;
             }
 
             Row r = shown.get(position);
             int color = colorFor(r.type);
 
-            View accent = outer.findViewById(ID_ACCENT);
-            accent.setBackgroundColor(color);
+            card.setBackground(cardFor(r.type));
+            card.findViewById(ID_ACCENT).setBackground(Ui.bar(ctx, color, 6, 3));
 
-            TextView badge = outer.findViewById(ID_BADGE);
-            badge.setText(symbol(r.type));
-            badge.setTextColor(color);
-            badge.setBackground(Ui.round(ctx, blend(color), 0, 20));
+            FrameLayout iconBox = (FrameLayout) card.findViewById(ID_ICON).getParent();
+            iconBox.setBackground(ringFor(r.type));
+            ((ImageView) card.findViewById(ID_ICON))
+                    .setImageDrawable(Glyphs.make(glyphFor(r.type), color));
 
-            ((TextView) outer.findViewById(ID_NAME)).setText(r.who);
-            ((TextView) outer.findViewById(ID_DATE)).setText(r.date);
-            ((TextView) outer.findViewById(ID_TIME)).setText(r.time);
-            return outer;
+            TextView name = card.findViewById(ID_NAME);
+            TextView number = card.findViewById(ID_NUMBER);
+            boolean hasName = r.name != null && !r.name.isEmpty();
+            if (hasName) {
+                name.setText(r.name);
+                number.setText(r.number);
+                number.setVisibility(View.VISIBLE);
+            } else {
+                // No contact name: the number itself is the title, and it stays
+                // in the same right-aligned column as the names.
+                name.setText(r.number.isEmpty() ? "غير معروف" : r.number);
+                number.setVisibility(View.GONE);
+            }
+            name.setTextColor(Ui.TEXT);
+
+            ((TextView) card.findViewById(ID_DATE)).setText(r.date);
+            ((TextView) card.findViewById(ID_TIME)).setText(r.time);
+            return card;
         }
-    }
-
-    private int blend(int color) {
-        int r = (int) (Color.red(color) * 0.16f);
-        int g = (int) (Color.green(color) * 0.16f);
-        int b = (int) (Color.blue(color) * 0.16f);
-        return Color.rgb(r, g, b);
     }
 }

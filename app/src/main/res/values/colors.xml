@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="bg">#05070D</color>
-    <color name="surface">#0C1220</color>
+    <color name="surface">#080C16</color>
+    <color name="card">#0A1322</color>
+    <color name="card_inner">#070E1A</color>
     <color name="neon">#00E5FF</color>
     <color name="text">#E8F6FF</color>
     <color name="dim">#6E8CA0</color>
