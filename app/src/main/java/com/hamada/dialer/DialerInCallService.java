@@ -74,6 +74,9 @@ public class DialerInCallService extends InCallService {
             notifyChanged();
             return;
         }
+        // Free our own tone generator before the call goes up: a tone of ours
+        // must never hold the audio path while the network ringback plays.
+        Fx.release();
         primeAudioForCall();
         showCallScreen();
         notifyChanged();
@@ -114,15 +117,22 @@ public class DialerInCallService extends InCallService {
         }
     }
 
+    /** The first prime of a call: earpiece, unmuted. */
+    void primeAudioForCall() {
+        primeAudio(false);
+    }
+
     /**
-     * Puts a fresh call on the earpiece, unmuted. Without an explicit route the
+     * Puts a call on the earpiece and unmuted. Without an explicit route the
      * audio path can be left undefined on some devices, which is how the
      * ringback of an outgoing call ends up silent.
      *
-     * A connected headset keeps its route; a later press on the speaker button
-     * is never undone because this only runs when a call is added.
+     * A connected headset keeps its route, so a headset is never pulled back to
+     * the earpiece. {@code force} re-asserts the earpiece even when Telecom
+     * already reports it: some phones accept the route this early and drop it
+     * again when the call really starts, and the ringback then stays silent.
      */
-    void primeAudioForCall() {
+    void primeAudio(boolean force) {
         try {
             setMuted(false);
         } catch (Exception ignored) {
@@ -130,8 +140,9 @@ public class DialerInCallService extends InCallService {
         try {
             CallAudioState state = getCallAudioState();
             int route = state == null ? CallAudioState.ROUTE_EARPIECE : state.getRoute();
-            if (route != CallAudioState.ROUTE_BLUETOOTH
-                    && route != CallAudioState.ROUTE_WIRED_HEADSET) {
+            boolean headset = route == CallAudioState.ROUTE_BLUETOOTH
+                    || route == CallAudioState.ROUTE_WIRED_HEADSET;
+            if (!headset && (force || route != CallAudioState.ROUTE_EARPIECE)) {
                 setAudioRoute(CallAudioState.ROUTE_EARPIECE);
             }
         } catch (Exception ignored) {

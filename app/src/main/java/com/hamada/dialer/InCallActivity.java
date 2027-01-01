@@ -94,6 +94,8 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
     private long activeSince = 0;
     private boolean finishing = false;
     private boolean audioPrimed = false;
+    /** True once the user pressed mute or speaker: their choice is final. */
+    private boolean userTouchedAudio = false;
     private int pickRetries = 0;
     private String shownNumber = "";
     private String lastTimerText = "";
@@ -120,6 +122,9 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         handler.removeCallbacks(updateTask);
         handler.post(updateTask);
     }
+
+    /** The two bounded audio re-checks after a call starts. */
+    private final Runnable verifyTask = this::verifyAudio;
 
     /** One second of work: the timer text only. */
     private final Runnable tick = new Runnable() {
@@ -586,6 +591,8 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         call = c;
         activeSince = 0;
         audioPrimed = false;
+        userTouchedAudio = false;
+        handler.removeCallbacks(verifyTask);
         lastTimerText = "";
         lastStateLabel = "";
         callback = new Call.Callback() {
@@ -670,7 +677,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         syncAudio();
     }
 
-    /** Earpiece + unmuted at the start of a call; never touched again after that. */
+    /** Earpiece + unmuted at the start of a call; after that only on drift. */
     private void primeAudioOnce() {
         if (audioPrimed) {
             return;
@@ -679,6 +686,40 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         DialerInCallService svc = DialerInCallService.instance;
         if (svc != null) {
             onTelecom(svc::primeAudioForCall);
+        }
+        // Some phones accept a route set this early and drop it again when the
+        // call really starts, and the ringback of an outgoing call then comes
+        // out silent. Look again a moment later and re-assert it.
+        handler.postDelayed(verifyTask, 700);
+        handler.postDelayed(verifyTask, 2000);
+    }
+
+    /**
+     * Re-applies earpiece + unmuted if the call drifted away from it. Bounded:
+     * it runs at most twice per call, only while the call is being set up, and
+     * never after the user pressed mute or speaker.
+     */
+    private void verifyAudio() {
+        if (userTouchedAudio || isFinishing()) {
+            return;
+        }
+        Call current = call;
+        if (current == null) {
+            return;
+        }
+        int state;
+        try {
+            state = current.getState();
+        } catch (Exception e) {
+            return;
+        }
+        if (state != Call.STATE_DIALING && state != Call.STATE_CONNECTING
+                && state != Call.STATE_ACTIVE && state != Call.STATE_AUDIO_PROCESSING) {
+            return;
+        }
+        DialerInCallService svc = DialerInCallService.instance;
+        if (svc != null) {
+            onTelecom(() -> svc.primeAudio(true));
         }
     }
 
@@ -1046,6 +1087,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
     private void toggleMute() {
         // Flip the UI first so the button always answers the finger, then tell
         // Telecom from the worker thread.
+        userTouchedAudio = true;
         muteButton.on = !muteButton.on;
         paintToggle(muteButton);
         final boolean want = muteButton.on;
@@ -1056,6 +1098,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
     }
 
     private void toggleSpeaker() {
+        userTouchedAudio = true;
         speakerButton.on = !speakerButton.on;
         paintToggle(speakerButton);
         final boolean want = speakerButton.on;

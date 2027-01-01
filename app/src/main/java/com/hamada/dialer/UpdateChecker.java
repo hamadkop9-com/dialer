@@ -7,7 +7,9 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
+import android.os.Looper;
 import android.text.TextUtils;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -36,6 +38,8 @@ final class UpdateChecker {
             "https://github.com/hamadkop9-com/dialer/releases/latest";
     private static final String API =
             "https://api.github.com/repos/hamadkop9-com/dialer/releases/latest";
+    private static final String FEED =
+            "https://github.com/hamadkop9-com/dialer/releases.atom";
     private static final String DOWNLOAD_BASE =
             "https://github.com/hamadkop9-com/dialer/releases/download/";
     private static final String APK_NAME = "app-release.apk";
@@ -49,14 +53,19 @@ final class UpdateChecker {
     private static final String KEY_VERSION = "pending_version";
     private static final String KEY_URL = "pending_url";
 
+    private static final String TAG = "UpdateChecker";
+
     private static volatile boolean running = false;
-    private static volatile boolean dialogShown = false;
+    /** The version the dialog was already shown for in this process. */
+    private static volatile String shownVersion = "";
+    /** Sent with every request; GitHub rejects requests without one. */
+    private static volatile String userAgent = "Dialer-Android";
 
     private UpdateChecker() {
     }
 
     static void check(final Activity activity) {
-        if (dialogShown) {
+        if (activity == null) {
             return;
         }
         SharedPreferences prefs =
@@ -74,23 +83,28 @@ final class UpdateChecker {
             return;
         }
         if (running) {
+            Log.d(TAG, "check skipped: one is already running");
             return;
         }
         running = true;
 
         final String installed = installedVersion(activity);
+        userAgent = "Dialer-Android/" + (TextUtils.isEmpty(installed) ? "?" : installed);
+        Log.d(TAG, "check start, installed=" + installed);
         Thread worker = new Thread(() -> {
             String version = null;
             String downloadUrl = null;
             boolean answered = false;
             try {
                 version = tagFromRedirect();
+                Log.d(TAG, "redirect probe -> " + version);
                 if (version != null) {
                     answered = true;
                     downloadUrl = DOWNLOAD_BASE + version + "/" + APK_NAME;
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
                 // no network: fall through to the API attempt
+                Log.d(TAG, "redirect probe failed: " + t);
             }
             if (version == null) {
                 try {
@@ -100,8 +114,22 @@ final class UpdateChecker {
                         downloadUrl = api[1];
                         answered = true;
                     }
-                } catch (Throwable ignored) {
+                    Log.d(TAG, "api probe -> " + version);
+                } catch (Throwable t) {
+                    Log.d(TAG, "api probe failed: " + t);
+                }
+            }
+            if (version == null) {
+                try {
+                    version = tagFromAtom();
+                    Log.d(TAG, "feed probe -> " + version);
+                    if (version != null) {
+                        answered = true;
+                        downloadUrl = DOWNLOAD_BASE + version + "/" + APK_NAME;
+                    }
+                } catch (Throwable t) {
                     // still nothing: stay quiet and try again on the next resume
+                    Log.d(TAG, "feed probe failed: " + t);
                 }
             }
 
@@ -109,6 +137,8 @@ final class UpdateChecker {
             final String foundUrl = downloadUrl;
             final boolean newer = version != null
                     && compareVersions(version, installed) > 0;
+            Log.d(TAG, "found=" + version + " installed=" + installed
+                    + " newer=" + newer + " answered=" + answered);
 
             SharedPreferences.Editor editor = prefs.edit();
             if (answered) {
@@ -142,7 +172,7 @@ final class UpdateChecker {
             conn.setReadTimeout(READ_TIMEOUT_MS);
             conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("GET");
-            conn.setRequestProperty("User-Agent", "Dialer-Android");
+            conn.setRequestProperty("User-Agent", userAgent);
             int code = conn.getResponseCode();
             if (code < 300 || code >= 400) {
                 return null;
@@ -188,7 +218,7 @@ final class UpdateChecker {
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
             conn.setRequestMethod("GET");
-            conn.setRequestProperty("User-Agent", "Dialer-Android");
+            conn.setRequestProperty("User-Agent", userAgent);
             conn.setRequestProperty("Accept", "application/vnd.github+json");
             if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
                 return null;
@@ -238,14 +268,87 @@ final class UpdateChecker {
         }
     }
 
+    /**
+     * Last resort: the public releases feed on github.com. It is plain XML, it
+     * needs no API token and it is served from the same host as the download, so
+     * it still answers on networks where api.github.com is blocked.
+     */
+    private static String tagFromAtom() throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(FEED).openConnection();
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", userAgent);
+            if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
+                return null;
+            }
+            StringBuilder body = new StringBuilder();
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(
+                    conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = in.readLine()) != null) {
+                    body.append(line).append('\n');
+                }
+            }
+            // The newest release is the first <entry>; its <id> ends with the tag
+            // (tag:github.com,2008:Repository/<id>/v2.0).
+            int entry = body.indexOf("<entry>");
+            if (entry < 0) {
+                return null;
+            }
+            String first = body.substring(entry);
+            int idStart = first.indexOf("<id>");
+            if (idStart >= 0) {
+                int idEnd = first.indexOf("</id>", idStart);
+                if (idEnd > idStart) {
+                    String id = first.substring(idStart + 4, idEnd).trim();
+                    int slash = id.lastIndexOf('/');
+                    if (slash >= 0 && slash + 1 < id.length()) {
+                        String tag = normalize(id.substring(slash + 1));
+                        if (!tag.isEmpty()) {
+                            return tag;
+                        }
+                    }
+                }
+            }
+            int titleStart = first.indexOf("<title>");
+            if (titleStart >= 0) {
+                int titleEnd = first.indexOf("</title>", titleStart);
+                if (titleEnd > titleStart) {
+                    String tag = normalize(first.substring(titleStart + 7, titleEnd));
+                    if (!tag.isEmpty()) {
+                        return tag;
+                    }
+                }
+            }
+            return null;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
     // ---- dialog -------------------------------------------------------------
 
     private static void show(final Activity activity, final String version,
                              final String downloadUrl) {
-        if (dialogShown || activity.isFinishing() || activity.isDestroyed()) {
+        if (activity == null || TextUtils.isEmpty(version)) {
             return;
         }
-        dialogShown = true;
+        // The dialog is built on the main thread, whoever asked for it.
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            activity.runOnUiThread(() -> show(activity, version, downloadUrl));
+            return;
+        }
+        if (TextUtils.equals(version, shownVersion)
+                || activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        shownVersion = version;
+        Log.d(TAG, "showing update dialog for " + version + " -> " + downloadUrl);
         final String installed = installedVersion(activity);
         AlertDialog.Builder b = new AlertDialog.Builder(activity);
         b.setTitle("في نسخة جديدة " + version);
@@ -256,6 +359,7 @@ final class UpdateChecker {
         b.setPositiveButton("نزّل النسخة الجديدة", new DialogInterface.OnClickListener() {
             @Override
             public void onClick(DialogInterface dialog, int which) {
+                Log.d(TAG, "update accepted, opening " + downloadUrl);
                 openBrowser(activity, downloadUrl);
             }
         });
