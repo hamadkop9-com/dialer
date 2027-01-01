@@ -58,9 +58,47 @@ public class DialerInCallService extends InCallService {
     @Override
     public void onCallAdded(Call call) {
         super.onCallAdded(call);
+        if (rejectIfBlocked(call)) {
+            notifyChanged();
+            return;
+        }
         primeAudioForCall();
         showCallScreen();
         notifyChanged();
+    }
+
+    /**
+     * A number on the blocked list never rings: the call is rejected on the spot
+     * and the call screen is not opened for it.
+     */
+    private boolean rejectIfBlocked(Call call) {
+        try {
+            int state = call.getState();
+            if (state != Call.STATE_RINGING && state != Call.STATE_SIMULATED_RINGING) {
+                return false;
+            }
+            String number = "";
+            Call.Details details = call.getDetails();
+            if (details != null && details.getHandle() != null) {
+                String s = details.getHandle().getSchemeSpecificPart();
+                if (s != null) {
+                    number = s;
+                }
+            }
+            if (number.isEmpty() || !Store.isBlocked(this, number)) {
+                return false;
+            }
+            final Call ringing = call;
+            new Thread(() -> {
+                try {
+                    ringing.reject(false, null);
+                } catch (Exception ignored) {
+                }
+            }, "blocked-call").start();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**

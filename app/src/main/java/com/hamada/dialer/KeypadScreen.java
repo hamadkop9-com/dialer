@@ -16,12 +16,17 @@ import android.provider.ContactsContract;
 import android.telecom.PhoneAccount;
 import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
+import android.text.Editable;
+import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
 import android.widget.AbsListView;
 import android.widget.BaseAdapter;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -63,6 +68,7 @@ public class KeypadScreen {
     private final LinearLayout displayBlock;
     private final TextView display;
     private final TextView hint;
+    private final EditText nameSearch;
     private final TextView emptyView;
     private final ListView results;
     private final ResultAdapter adapter;
@@ -110,6 +116,40 @@ public class KeypadScreen {
         displayBlock.setPadding(Ui.dp(ctx, 8), Ui.dp(ctx, 14), Ui.dp(ctx, 8), Ui.dp(ctx, 6));
         displayBlock.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // A real text field for searching by name; the keypad keeps filling the
+        // number line underneath it.
+        nameSearch = new EditText(ctx);
+        nameSearch.setHint("ابحث بالاسم");
+        nameSearch.setHintTextColor(Ui.DIM);
+        nameSearch.setTextColor(Ui.TEXT);
+        nameSearch.setTextSize(14);
+        nameSearch.setSingleLine(true);
+        nameSearch.setInputType(InputType.TYPE_CLASS_TEXT);
+        nameSearch.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        nameSearch.setBackground(Ui.glow(ctx, Ui.CARD_INNER, Ui.alpha(Ui.NEON, 0x88), 14, 1f));
+        nameSearch.setPadding(Ui.dp(ctx, 14), Ui.dp(ctx, 9), Ui.dp(ctx, 14), Ui.dp(ctx, 9));
+        nameSearch.setGravity(Gravity.RIGHT);
+        nameSearch.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
+        nameSearch.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+                scheduleSearch();
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+            }
+        });
+        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        searchLp.bottomMargin = Ui.dp(ctx, 10);
+        displayBlock.addView(nameSearch, searchLp);
 
         display = Ui.label(ctx, "", 34, Ui.TEXT);
         display.setGravity(Gravity.CENTER);
@@ -368,29 +408,45 @@ public class KeypadScreen {
 
     private void scheduleSearch() {
         handler.removeCallbacks(searchTask);
-        if (typed.length() == 0) {
+        if (typed.length() == 0 && nameText().isEmpty()) {
             runSearch();
             return;
         }
         handler.postDelayed(searchTask, SEARCH_DELAY_MS);
     }
 
+    private String nameText() {
+        return nameSearch.getText().toString().trim().toLowerCase(Locale.ROOT);
+    }
+
     private void runSearch() {
         hits.clear();
-        String query = typed.toString().trim();
-        if (query.isEmpty()) {
+        String text = nameText();
+        String digits = digitsOf(typed.toString());
+        boolean byName = !text.isEmpty();
+        boolean byNumber = !digits.isEmpty();
+        if (!byName && !byNumber) {
             showResults(false);
             return;
         }
 
-        String text = query.toLowerCase(Locale.ROOT);
-        String digits = digitsOf(query);
         List<Hit> found = new ArrayList<>();
         for (Entry e : entries) {
-            int rank = rankOf(e, text, digits);
-            if (rank >= 0) {
-                found.add(new Hit(e, rank));
+            int nameRank = byName ? rankName(e, text) : -1;
+            int numberRank = byNumber ? rankNumber(e, digits) : -1;
+            if (byName && nameRank < 0) {
+                continue;
             }
+            if (byNumber && numberRank < 0) {
+                continue;
+            }
+            int rank;
+            if (byName && byNumber) {
+                rank = Math.min(nameRank, numberRank);
+            } else {
+                rank = byName ? nameRank : numberRank;
+            }
+            found.add(new Hit(e, rank));
         }
         Collections.sort(found, (a, b) -> {
             if (a.rank != b.rank) {
@@ -407,37 +463,38 @@ public class KeypadScreen {
         showResults(true);
     }
 
-    /**
-     * 0 = exact, 1 = starts with / same last seven digits, 2 = name contains,
-     * 3 = digits appear somewhere, -1 = no match.
-     */
-    private static int rankOf(Entry e, String text, String digits) {
-        int rank = -1;
-        if (!text.isEmpty() && !e.nameLower.isEmpty()) {
-            if (e.nameLower.startsWith(text)) {
-                rank = 0;
-            } else if (e.nameLower.contains(text)) {
-                rank = 2;
-            }
+    /** 0 = name starts with the text, 2 = the name contains it, -1 = no match. */
+    private static int rankName(Entry e, String text) {
+        if (e.nameLower.isEmpty()) {
+            return -1;
         }
-        if (!digits.isEmpty()) {
-            int byNumber;
-            if (e.digits.equals(digits)) {
-                byNumber = 0;
-            } else if (digits.length() >= 7) {
-                byNumber = e.digits.endsWith(digits.substring(digits.length() - 7)) ? 1 : -1;
-            } else if (e.digits.startsWith(digits)) {
-                byNumber = 1;
-            } else if (e.digits.contains(digits)) {
-                byNumber = 3;
-            } else {
-                byNumber = -1;
-            }
-            if (byNumber >= 0 && (rank < 0 || byNumber < rank)) {
-                rank = byNumber;
-            }
+        if (e.nameLower.startsWith(text)) {
+            return 0;
         }
-        return rank;
+        if (e.nameLower.contains(text)) {
+            return 2;
+        }
+        return -1;
+    }
+
+    /** 0 = same number, 1 = starts with / same last seven digits, 3 = contains. */
+    private static int rankNumber(Entry e, String digits) {
+        if (digits.isEmpty()) {
+            return -1;
+        }
+        if (e.digits.equals(digits)) {
+            return 0;
+        }
+        if (digits.length() >= 7) {
+            return e.digits.endsWith(digits.substring(digits.length() - 7)) ? 1 : -1;
+        }
+        if (e.digits.startsWith(digits)) {
+            return 1;
+        }
+        if (e.digits.contains(digits)) {
+            return 3;
+        }
+        return -1;
     }
 
     private void showResults(boolean hasQuery) {

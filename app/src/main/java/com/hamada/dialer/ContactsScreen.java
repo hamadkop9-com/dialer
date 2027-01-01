@@ -13,6 +13,7 @@ import android.widget.BaseAdapter;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.core.content.ContextCompat;
 
@@ -54,6 +55,20 @@ public class ContactsScreen {
                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 ctx.startActivity(i);
             }
+        });
+        // Long press: star or unstar, the same list the favourites tab shows.
+        list.setOnItemLongClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= rows.size()) {
+                return false;
+            }
+            String number = rows.get(position)[1];
+            if (number == null || number.isEmpty()) {
+                return false;
+            }
+            boolean added = Store.toggleFavourite(ctx, number);
+            Toast.makeText(ctx, added ? "اتضافت للمفضلة" : "اتشالت من المفضلة",
+                    Toast.LENGTH_SHORT).show();
+            return true;
         });
         root.addView(list, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));

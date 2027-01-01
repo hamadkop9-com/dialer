@@ -38,9 +38,10 @@ public class MainActivity extends AppCompatActivity {
     private CallLogScreen logScreen;
     private KeypadScreen keypad;
     private ContactsScreen contacts;
+    private FavoritesScreen favourites;
     private TextView[] tabs;
     private View[] tabBars;
-    private ImageView star;
+    private ImageView starTab;
     private int current = 0;
     private boolean firstResume = true;
     private boolean contactsAsked = false;
@@ -77,30 +78,20 @@ public class MainActivity extends AppCompatActivity {
         bar.setPadding(p, p, p, p);
 
         tabs = new TextView[3];
-        tabBars = new View[3];
+        tabBars = new View[4];
         tabs[0] = tabButton(bar, "السجل", 0);
         tabs[1] = tabButton(bar, "الأرقام", 1);
         tabs[2] = tabButton(bar, "جهات", 2);
-
-        FrameLayout starBox = new FrameLayout(this);
-        starBox.setLayoutParams(new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        star = new ImageView(this);
-        star.setImageDrawable(Glyphs.make(Glyphs.STAR, Ui.DIM));
-        star.setLayoutParams(new FrameLayout.LayoutParams(
-                Ui.dp(this, 22), Ui.dp(this, 22), Gravity.CENTER));
-        starBox.addView(star);
-        starBox.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 12));
-        starBox.setOnClickListener(v -> requestDefault());
-        bar.addView(starBox);
+        starTab = tabIcon(bar, Glyphs.STAR, 3);
 
         bottom.addView(bar);
         root.addView(bottom);
         setContentView(root);
 
-        logScreen = new CallLogScreen(this);
+        logScreen = new CallLogScreen(this, this::requestDefault);
         keypad = new KeypadScreen(this);
         contacts = new ContactsScreen(this);
+        favourites = new FavoritesScreen(this);
 
         show(0);
         askPerms();
@@ -115,8 +106,12 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         // The call log refreshes itself: coming back to the app, or back from a
         // call, re-reads it. There is no refresh button any more.
-        if (!firstResume && current == 0 && logScreen != null) {
-            logScreen.load();
+        if (!firstResume && logScreen != null) {
+            if (current == 0) {
+                logScreen.load();
+            } else if (current == 3) {
+                favourites.load();
+            }
         }
         firstResume = false;
     }
@@ -175,6 +170,40 @@ public class MainActivity extends AppCompatActivity {
         return t;
     }
 
+    /** A tab whose label is a glyph instead of text (the favourites star). */
+    private ImageView tabIcon(LinearLayout bar, String glyph, final int index) {
+        LinearLayout item = new LinearLayout(this);
+        item.setOrientation(LinearLayout.VERTICAL);
+        item.setGravity(Gravity.CENTER);
+        item.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 6));
+        item.setLayoutParams(new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        ImageView icon = new ImageView(this);
+        icon.setImageDrawable(Glyphs.make(glyph, Ui.DIM));
+        icon.setLayoutParams(new LinearLayout.LayoutParams(
+                Ui.dp(this, 22), Ui.dp(this, 22)));
+
+        View underline = new View(this);
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 46), Ui.dp(this, 3));
+        ulp.topMargin = Ui.dp(this, 6);
+        ulp.gravity = Gravity.CENTER_HORIZONTAL;
+        underline.setLayoutParams(ulp);
+        underline.setBackground(Ui.underline(this, Ui.NEON));
+        underline.setVisibility(View.INVISIBLE);
+
+        item.addView(icon);
+        item.addView(underline);
+        item.setOnClickListener(v -> {
+            Fx.tick();
+            show(index);
+        });
+        tabBars[index] = underline;
+        bar.addView(item);
+        return icon;
+    }
+
     private void show(int index) {
         current = index;
         content.removeAllViews();
@@ -188,17 +217,21 @@ public class MainActivity extends AppCompatActivity {
             // search needs the first time this screen opens.
             keypad.refresh();
             askContacts();
-        } else {
+        } else if (index == 2) {
             v = contacts.getView();
             contacts.load();
+        } else {
+            v = favourites.getView();
+            favourites.load();
         }
         content.addView(v);
         for (int i = 0; i < tabs.length; i++) {
-            boolean active = i == index;
-            tabs[i].setTextColor(active ? Ui.NEON : Ui.DIM);
-            tabBars[i].setVisibility(active ? View.VISIBLE : View.INVISIBLE);
+            tabs[i].setTextColor(i == index ? Ui.NEON : Ui.DIM);
         }
-        star.setImageDrawable(Glyphs.make(Glyphs.STAR, Ui.DIM));
+        for (int i = 0; i < tabBars.length; i++) {
+            tabBars[i].setVisibility(i == index ? View.VISIBLE : View.INVISIBLE);
+        }
+        starTab.setImageDrawable(Glyphs.make(Glyphs.STAR, index == 3 ? Ui.NEON : Ui.DIM));
     }
 
     private void askPerms() {

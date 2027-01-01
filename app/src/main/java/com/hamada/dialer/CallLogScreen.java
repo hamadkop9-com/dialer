@@ -1,6 +1,7 @@
 package com.hamada.dialer;
 
 import android.Manifest;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -9,6 +10,8 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.CallLog;
 import android.text.Editable;
 import android.text.TextUtils;
@@ -27,6 +30,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.core.content.ContextCompat;
 
@@ -68,6 +72,8 @@ public class CallLogScreen {
     private final Map<Integer, Drawable> cardBacks = new HashMap<>();
     private final Map<Integer, Drawable> rings = new HashMap<>();
     private final RowAdapter adapter;
+    private final Runnable onRequestDefault;
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private int filter = -1;
     private String query = "";
 
@@ -89,8 +95,9 @@ public class CallLogScreen {
         }
     }
 
-    public CallLogScreen(Context ctx) {
+    public CallLogScreen(Context ctx, Runnable onRequestDefault) {
         this.ctx = ctx;
+        this.onRequestDefault = onRequestDefault;
         root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Ui.BG);
@@ -199,6 +206,15 @@ public class CallLogScreen {
                 ctx.startActivity(i);
             }
         });
+        // Long press a row: call, star it, or block the number.
+        list.setOnItemLongClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= shown.size()) {
+                return false;
+            }
+            Fx.tick();
+            showRowMenu(shown.get(position));
+            return true;
+        });
         stack.addView(list, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
@@ -211,7 +227,7 @@ public class CallLogScreen {
         // No refresh button: the log reloads itself in onResume (returning to the
         // app, or coming back from a call). Search and more now split the width.
         floatBar.addView(floatButton(Glyphs.SEARCH, "بحث", this::toggleSearch));
-        floatBar.addView(floatButton(Glyphs.MORE, "المزيد", this::showAbout));
+        floatBar.addView(floatButton(Glyphs.MORE, "المزيد", this::showMore));
 
         FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -314,6 +330,111 @@ public class CallLogScreen {
             query = "";
             applyFilter();
         }
+    }
+
+    /** The «المزيد» menu: export, blocked numbers, default dialer, about. */
+    private void showMore() {
+        CharSequence[] items = {
+                "تصدير سجل المكالمات (CSV)",
+                "الأرقام المحظورة",
+                "تعيين كتطبيق افتراضي",
+                "عن التطبيق"
+        };
+        new AlertDialog.Builder(ctx)
+                .setTitle("المزيد")
+                .setItems(items, (dialog, which) -> {
+                    if (which == 0) {
+                        exportLog();
+                    } else if (which == 1) {
+                        showBlocked();
+                    } else if (which == 2) {
+                        if (onRequestDefault != null) {
+                            onRequestDefault.run();
+                        }
+                    } else {
+                        showAbout();
+                    }
+                })
+                .show();
+    }
+
+    /** Long press on a call: call back, add/remove the star, block or unblock. */
+    private void showRowMenu(final Row row) {
+        final String number = row.number;
+        if (number == null || number.isEmpty()) {
+            return;
+        }
+        final boolean favourite = Store.isFavourite(ctx, number);
+        final boolean blocked = Store.isBlocked(ctx, number);
+        CharSequence[] items = {
+                "اتصال",
+                favourite ? "إزالة من المفضلة" : "إضافة للمفضلة",
+                blocked ? "إلغاء الحظر" : "حظر الرقم"
+        };
+        new AlertDialog.Builder(ctx)
+                .setTitle(row.name == null || row.name.isEmpty() ? number : row.name)
+                .setItems(items, (dialog, which) -> {
+                    if (which == 0) {
+                        dial(number);
+                    } else if (which == 1) {
+                        boolean added = Store.toggleFavourite(ctx, number);
+                        toast(added ? "اتضافت للمفضلة" : "اتشالت من المفضلة");
+                    } else {
+                        boolean now = Store.toggleBlocked(ctx, number);
+                        toast(now ? "الرقم اتحظر — المكالمات الجاية منه هتترفض"
+                                : "اتشال الحظر عن الرقم");
+                    }
+                })
+                .show();
+    }
+
+    private void showBlocked() {
+        final List<String[]> blocked = Store.blocked(ctx);
+        if (blocked.isEmpty()) {
+            new AlertDialog.Builder(ctx)
+                    .setTitle("الأرقام المحظورة")
+                    .setMessage("مفيش أرقام محظورة.\nاضغط مطولاً على أي مكالمة في السجل واختار «حظر الرقم».")
+                    .setPositiveButton("تمام", null)
+                    .show();
+            return;
+        }
+        CharSequence[] items = new CharSequence[blocked.size()];
+        for (int i = 0; i < blocked.size(); i++) {
+            items[i] = blocked.get(i)[1] + "  —  إلغاء الحظر";
+        }
+        new AlertDialog.Builder(ctx)
+                .setTitle("الأرقام المحظورة")
+                .setItems(items, (dialog, which) -> {
+                    Store.unblock(ctx, blocked.get(which)[1]);
+                    toast("اتشال الحظر عن " + blocked.get(which)[1]);
+                    showBlocked();
+                })
+                .setNegativeButton("إغلاق", null)
+                .show();
+    }
+
+    private void exportLog() {
+        toast("بيتصدّر سجل المكالمات...");
+        new Thread(() -> {
+            final String message = CallLogExport.write(ctx);
+            handler.post(() -> Toast.makeText(ctx, message, Toast.LENGTH_LONG).show());
+        }, "call-log-export").start();
+    }
+
+    private void dial(String number) {
+        boolean canCall = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CALL_PHONE)
+                == PackageManager.PERMISSION_GRANTED;
+        try {
+            Intent i = new Intent(canCall ? Intent.ACTION_CALL : Intent.ACTION_DIAL,
+                    Uri.parse("tel:" + Uri.encode(number)));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void toast(String text) {
+        Toast.makeText(ctx, text, Toast.LENGTH_SHORT).show();
     }
 
     private void showAbout() {
