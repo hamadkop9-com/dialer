@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.role.RoleManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -35,6 +36,23 @@ public class MainActivity extends AppCompatActivity {
             Manifest.permission.READ_PHONE_STATE
     };
 
+    /**
+     * The same list plus POST_NOTIFICATIONS, which only exists from Android 13.
+     * Asking for it on older releases would come back denied every launch.
+     */
+    private static String[] permissions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return new String[]{
+                    Manifest.permission.READ_CALL_LOG,
+                    Manifest.permission.READ_CONTACTS,
+                    Manifest.permission.CALL_PHONE,
+                    Manifest.permission.READ_PHONE_STATE,
+                    Manifest.permission.POST_NOTIFICATIONS
+            };
+        }
+        return PERMS;
+    }
+
     private FrameLayout content;
     private CallLogScreen logScreen;
     private KeypadScreen keypad;
@@ -48,6 +66,7 @@ public class MainActivity extends AppCompatActivity {
     private boolean firstResume = true;
     private boolean contactsAsked = false;
     private boolean smsAsked = false;
+    private TextView missedBadge;
     private boolean permRequestPending = false;
 
     @Override
@@ -121,6 +140,7 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         firstResume = false;
+        updateMissedBadge();
         // Cheap update probe on every resume; it is throttled to once every ten
         // minutes and never touches the main thread.
         UpdateChecker.check(this);
@@ -134,6 +154,18 @@ public class MainActivity extends AppCompatActivity {
 
     private void handleIntent(Intent intent) {
         if (intent == null) {
+            return;
+        }
+        // Tapped from the missed-call notification: show the missed calls.
+        if (intent.getBooleanExtra(MissedCalls.EXTRA_MISSED, false)) {
+            show(0);
+            logScreen.showMissed();
+            String callBack = intent.getStringExtra(MissedCalls.EXTRA_CALL_BACK);
+            intent.removeExtra(MissedCalls.EXTRA_MISSED);
+            intent.removeExtra(MissedCalls.EXTRA_CALL_BACK);
+            if (callBack != null && !callBack.isEmpty()) {
+                dial(callBack);
+            }
             return;
         }
         Uri data = intent.getData();
@@ -168,7 +200,26 @@ public class MainActivity extends AppCompatActivity {
         underline.setBackground(Ui.underline(this, Ui.NEON));
         underline.setVisibility(View.INVISIBLE);
 
-        item.addView(t);
+        if (index == 0) {
+            // The call log tab carries the unread missed-call count.
+            FrameLayout labelBox = new FrameLayout(this);
+            labelBox.addView(t);
+            missedBadge = Ui.label(this, "", 9, 0xFFFFFFFF);
+            missedBadge.setGravity(Gravity.CENTER);
+            missedBadge.setTypeface(Typeface.DEFAULT_BOLD);
+            missedBadge.setBackground(Ui.round(this, Ui.RED, 0, 8));
+            missedBadge.setPadding(Ui.dp(this, 4), 0, Ui.dp(this, 4), 0);
+            missedBadge.setVisibility(View.GONE);
+            FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.END);
+            badgeLp.setMarginEnd(Ui.dp(this, 10));
+            labelBox.addView(missedBadge, badgeLp);
+            item.addView(labelBox);
+        } else {
+            item.addView(t);
+        }
         item.addView(underline);
         item.setOnClickListener(v -> {
             Fx.tick();
@@ -221,6 +272,8 @@ public class MainActivity extends AppCompatActivity {
         if (index == 0) {
             v = logScreen.getView();
             logScreen.load();
+            // Seeing the log means the missed calls have been seen.
+            MissedCalls.clear(this);
         } else if (index == 1) {
             v = keypad.getView();
             // Fresh contacts and call log for the search, plus the permission the
@@ -246,14 +299,40 @@ public class MainActivity extends AppCompatActivity {
             tabBars[i].setVisibility(i == index ? View.VISIBLE : View.INVISIBLE);
         }
         starTab.setImageDrawable(Glyphs.make(Glyphs.STAR, index == 4 ? Ui.NEON : Ui.DIM));
+        updateMissedBadge();
+    }
+
+    private void updateMissedBadge() {
+        if (missedBadge == null) {
+            return;
+        }
+        int count = MissedCalls.count(this);
+        if (count <= 0) {
+            missedBadge.setVisibility(View.GONE);
+            return;
+        }
+        missedBadge.setText(count > 99 ? "99+" : String.valueOf(count));
+        missedBadge.setVisibility(View.VISIBLE);
+    }
+
+    private void dial(String number) {
+        boolean canCall = ContextCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE)
+                == PackageManager.PERMISSION_GRANTED;
+        try {
+            Intent i = new Intent(canCall ? Intent.ACTION_CALL : Intent.ACTION_DIAL,
+                    Uri.parse("tel:" + Uri.encode(number)));
+            startActivity(i);
+        } catch (Exception ignored) {
+        }
     }
 
     private void askPerms() {
-        for (String perm : PERMS) {
+        String[] wanted = permissions();
+        for (String perm : wanted) {
             if (ContextCompat.checkSelfPermission(this, perm)
                     != PackageManager.PERMISSION_GRANTED) {
                 permRequestPending = true;
-                ActivityCompat.requestPermissions(this, PERMS, REQ_PERMS);
+                ActivityCompat.requestPermissions(this, wanted, REQ_PERMS);
                 return;
             }
         }

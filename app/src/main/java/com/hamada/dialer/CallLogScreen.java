@@ -466,6 +466,13 @@ public class CallLogScreen {
         return c;
     }
 
+    /** Called from the missed-call notification: land on the missed filter. */
+    public void showMissed() {
+        filter = CallLog.Calls.MISSED_TYPE;
+        paintPills();
+        load();
+    }
+
     public void load() {
         all.clear();
         if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CALL_LOG)

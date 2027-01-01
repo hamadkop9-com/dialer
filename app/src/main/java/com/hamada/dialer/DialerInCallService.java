@@ -5,7 +5,10 @@ import android.telecom.Call;
 import android.telecom.CallAudioState;
 import android.telecom.InCallService;
 
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 
 /**
  * The Telecom in-call service: the app's half of being the default dialer.
@@ -28,6 +31,14 @@ public class DialerInCallService extends InCallService {
     static DialerInCallService instance;
 
     private static Listener listener;
+
+    // Identity sets: a Call is tracked by the object Telecom handed us.
+    private final Set<Call> ringingCalls =
+            Collections.newSetFromMap(new IdentityHashMap<Call, Boolean>());
+    private final Set<Call> answeredCalls =
+            Collections.newSetFromMap(new IdentityHashMap<Call, Boolean>());
+    private final Set<Call> rejectedCalls =
+            Collections.newSetFromMap(new IdentityHashMap<Call, Boolean>());
 
     static void setListener(Listener l) {
         listener = l;
@@ -58,6 +69,7 @@ public class DialerInCallService extends InCallService {
     @Override
     public void onCallAdded(Call call) {
         super.onCallAdded(call);
+        watch(call);
         if (rejectIfBlocked(call)) {
             notifyChanged();
             return;
@@ -88,6 +100,7 @@ public class DialerInCallService extends InCallService {
             if (number.isEmpty() || !Store.isBlocked(this, number)) {
                 return false;
             }
+            rejectedCalls.add(call);
             final Call ringing = call;
             new Thread(() -> {
                 try {
@@ -156,6 +169,58 @@ public class DialerInCallService extends InCallService {
         } catch (Exception ignored) {
             // Never let a failed launch take the ringing call down with it.
         }
+    }
+
+    /**
+     * Follows a call so a ringing call that ends without being answered can be
+     * reported as missed. A call the user rejected on purpose is not "missed".
+     */
+    private void watch(final Call call) {
+        try {
+            call.registerCallback(new Call.Callback() {
+                @Override
+                public void onStateChanged(Call c, int state) {
+                    if (state == Call.STATE_RINGING || state == Call.STATE_SIMULATED_RINGING) {
+                        ringingCalls.add(c);
+                    } else if (state == Call.STATE_ACTIVE) {
+                        answeredCalls.add(c);
+                    } else if (state == Call.STATE_DISCONNECTED) {
+                        boolean missed = ringingCalls.contains(c)
+                                && !answeredCalls.contains(c)
+                                && !rejectedCalls.contains(c);
+                        ringingCalls.remove(c);
+                        answeredCalls.remove(c);
+                        rejectedCalls.remove(c);
+                        if (missed) {
+                            MissedCalls.recordAsync(DialerInCallService.this, numberOf(c));
+                        }
+                    }
+                }
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Marks a call the user rejected by hand, so it is not reported as missed. */
+    static void markRejected(Call call) {
+        DialerInCallService svc = instance;
+        if (svc != null && call != null) {
+            svc.rejectedCalls.add(call);
+        }
+    }
+
+    private static String numberOf(Call call) {
+        try {
+            Call.Details details = call.getDetails();
+            if (details != null && details.getHandle() != null) {
+                String s = details.getHandle().getSchemeSpecificPart();
+                if (s != null) {
+                    return s;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
     }
 
     private void notifyChanged() {

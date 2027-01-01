@@ -1,6 +1,7 @@
 package com.hamada.dialer;
 
 import android.Manifest;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
@@ -21,15 +22,18 @@ import android.telecom.Call;
 import android.telecom.CallAudioState;
 import android.telecom.TelecomManager;
 import android.telecom.VideoProfile;
+import android.telephony.SmsManager;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.view.WindowManager;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
@@ -312,11 +316,17 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         reject.circle.setBackground(Ui.ring(this, Ui.RED, 1.8f));
         reject.icon.setImageDrawable(Glyphs.make(Glyphs.HANGUP, Ui.RED));
         reject.label.setTextColor(Ui.RED);
+        RoundButton reply = roundButton(Glyphs.MESSAGE, "رد برسالة", 66, Ui.NEON,
+                this::showQuickReplies);
+        reply.circle.setBackground(Ui.ring(this, Ui.NEON, 1.7f));
+        reply.icon.setImageDrawable(Glyphs.make(Glyphs.MESSAGE, Ui.NEON));
+        reply.label.setTextColor(Ui.NEON);
         RoundButton answer = roundButton(Glyphs.CALL, "رد", 74, Ui.GREEN, this::answer);
         answer.circle.setBackground(Ui.ring(this, Ui.GREEN, 1.8f));
         answer.icon.setImageDrawable(Glyphs.make(Glyphs.CALL, Ui.GREEN));
         answer.label.setTextColor(Ui.GREEN);
         incomingBar.addView(reject.box);
+        incomingBar.addView(reply.box);
         incomingBar.addView(answer.box);
         column.addView(incomingBar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -900,7 +910,91 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         }
         // The screen closes on the state change / onCallRemoved, not before, so
         // a slow reject never leaves a live call without a screen.
+        DialerInCallService.markRejected(current);
         onTelecom(() -> current.reject(false, null));
+    }
+
+    // ---- quick reply --------------------------------------------------------
+
+    private static final String[] QUICK_REPLIES = {
+            "مشغول، هكلمك بعدين",
+            "مش قادر أرد دلوقتي",
+            "ابعتلي رسالة",
+            "هكلمك أول ما أفضى"
+    };
+
+    private void showQuickReplies() {
+        CharSequence[] items = new CharSequence[QUICK_REPLIES.length + 1];
+        for (int i = 0; i < QUICK_REPLIES.length; i++) {
+            items[i] = QUICK_REPLIES[i];
+        }
+        items[QUICK_REPLIES.length] = "اكتب رسالة...";
+        new AlertDialog.Builder(this)
+                .setTitle("رد برسالة")
+                .setItems(items, (dialog, which) -> {
+                    if (which == QUICK_REPLIES.length) {
+                        askCustomReply();
+                    } else {
+                        replyAndReject(QUICK_REPLIES[which]);
+                    }
+                })
+                .setNegativeButton("إلغاء", null)
+                .show();
+    }
+
+    private void askCustomReply() {
+        final EditText input = new EditText(this);
+        input.setHint("اكتب رسالتك");
+        input.setTextColor(Ui.TEXT);
+        input.setHintTextColor(Ui.DIM);
+        input.setTextSize(15);
+        input.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        new AlertDialog.Builder(this)
+                .setTitle("رد برسالة")
+                .setView(input)
+                .setPositiveButton("ابعت", (dialog, which) -> {
+                    String text = input.getText().toString().trim();
+                    if (!text.isEmpty()) {
+                        replyAndReject(text);
+                    }
+                })
+                .setNegativeButton("إلغاء", null)
+                .show();
+    }
+
+    /** Rejects the call and sends the message; without SEND_SMS it just rejects. */
+    private void replyAndReject(String text) {
+        final String number = shownNumber;
+        final Call current = call;
+        if (current != null) {
+            DialerInCallService.markRejected(current);
+            onTelecom(() -> current.reject(false, null));
+        } else {
+            scheduleFinish();
+        }
+        if (TextUtils.isEmpty(number)) {
+            return;
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS)
+                != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "المكالمة اترفضت — الرسالة محتاجة صلاحية إرسال الرسايل",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        final String body = text;
+        new Thread(() -> {
+            try {
+                SmsManager manager = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                        ? getSystemService(SmsManager.class) : SmsManager.getDefault();
+                if (manager == null) {
+                    return;
+                }
+                manager.sendMultipartTextMessage(number, null,
+                        manager.divideMessage(body), null, null);
+                SentSms.add(InCallActivity.this, number, body, System.currentTimeMillis());
+            } catch (Exception ignored) {
+            }
+        }, "quick-reply").start();
     }
 
     private void hangup() {
