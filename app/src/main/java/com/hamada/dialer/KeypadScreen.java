@@ -90,6 +90,7 @@ public class KeypadScreen {
     private boolean loading = false;
     private boolean reloadWanted = false;
     private boolean dataReady = false;
+    private boolean storeHooked = false;
 
     private final Runnable searchTask = this::runSearch;
 
@@ -330,112 +331,58 @@ public class KeypadScreen {
     }
 
     /**
-     * Re-reads contacts and the call log in the background and folds the result
-     * into the in-memory list. Safe to call on every visit to the screen.
+     * Rebuilds the searchable list from the app-wide caches: contacts are read
+     * once for the whole app, and the call log once per refresh, so switching
+     * to this tab no longer queries either provider again.
      */
     public void refresh() {
         loadAccounts();
-        if (loading) {
-            reloadWanted = true;
-            return;
+        if (!storeHooked) {
+            storeHooked = true;
+            CallLogStore.get().addListener(rows -> rebuildEntries());
         }
-        loading = true;
-        new Thread(() -> {
-            List<Entry> loaded;
-            try {
-                loaded = readEntries();
-            } catch (Throwable t) {
-                loaded = new ArrayList<>();
-            }
-            final List<Entry> ready = loaded;
-            handler.post(() -> {
-                loading = false;
-                dataReady = true;
-                entries.clear();
-                entries.addAll(ready);
-                if (typed.length() > 0) {
-                    scheduleSearch();
-                }
-                if (reloadWanted) {
-                    reloadWanted = false;
-                    refresh();
-                }
-            });
-        }, "keypad-search").start();
+        CallLogStore.get().refresh(ctx);
+        ContactsCache.get().load(ctx, this::rebuildEntries);
+        // Paint from whatever is already in memory; the caches call back when
+        // their fresh copy lands.
+        rebuildEntries();
     }
 
-    // ---- loading ------------------------------------------------------------
+    private void rebuildEntries() {
+        List<Entry> merged = mergeEntries();
+        dataReady = true;
+        entries.clear();
+        entries.addAll(merged);
+        if (typed.length() > 0 || nameSearch.getText().length() > 0) {
+            scheduleSearch();
+        }
+    }
 
-    private List<Entry> readEntries() {
+    /** Contacts and the newest call for each number, merged in memory. */
+    private List<Entry> mergeEntries() {
         Map<String, Entry> merged = new LinkedHashMap<>();
-
-        if (allowed(Manifest.permission.READ_CONTACTS)) {
-            String[] projection = {
-                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                    ContactsContract.CommonDataKinds.Phone.NUMBER
-            };
-            try (Cursor c = ctx.getContentResolver().query(
-                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI, projection,
-                    null, null,
-                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " ASC")) {
-                if (c != null) {
-                    int nName = c.getColumnIndexOrThrow(
-                            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME);
-                    int nNumber = c.getColumnIndexOrThrow(
-                            ContactsContract.CommonDataKinds.Phone.NUMBER);
-                    while (c.moveToNext()) {
-                        Entry e = new Entry(c.getString(nName), c.getString(nNumber), -1, 0);
-                        if (e.digits.isEmpty()) {
-                            continue;
-                        }
-                        Entry old = merged.get(e.digits);
-                        if (old == null || old.name.isEmpty()) {
-                            merged.put(e.digits, e);
-                        }
-                    }
-                }
-            } catch (Exception ignored) {
-                // Permission pulled away or provider missing: search the log only.
+        for (ContactsCache.Contact contact : ContactsCache.get().snapshot()) {
+            Entry e = new Entry(contact.name, contact.number, -1, 0);
+            if (e.digits.isEmpty()) {
+                continue;
+            }
+            Entry old = merged.get(e.digits);
+            if (old == null || old.name.isEmpty()) {
+                merged.put(e.digits, e);
             }
         }
-
-        if (allowed(Manifest.permission.READ_CALL_LOG)) {
-            String[] projection = {
-                    CallLog.Calls.NUMBER,
-                    CallLog.Calls.CACHED_NAME,
-                    CallLog.Calls.TYPE,
-                    CallLog.Calls.DATE
-            };
-            try (Cursor c = ctx.getContentResolver().query(CallLog.Calls.CONTENT_URI,
-                    projection, null, null, CallLog.Calls.DATE + " DESC")) {
-                if (c != null) {
-                    int nNumber = c.getColumnIndexOrThrow(CallLog.Calls.NUMBER);
-                    int nName = c.getColumnIndexOrThrow(CallLog.Calls.CACHED_NAME);
-                    int nType = c.getColumnIndexOrThrow(CallLog.Calls.TYPE);
-                    int nDate = c.getColumnIndexOrThrow(CallLog.Calls.DATE);
-                    int seen = 0;
-                    while (c.moveToNext() && seen < MAX_CALLS) {
-                        seen++;
-                        Entry call = new Entry(c.getString(nName), c.getString(nNumber),
-                                c.getInt(nType), c.getLong(nDate));
-                        if (call.digits.isEmpty()) {
-                            continue;
-                        }
-                        Entry old = merged.get(call.digits);
-                        if (old == null) {
-                            merged.put(call.digits, call);
-                        } else if (old.callType < 0) {
-                            // Keep the contact's name, but remember the newest call.
-                            merged.put(call.digits, new Entry(old.name, old.number,
-                                    call.callType, call.when));
-                        }
-                    }
-                }
-            } catch (Exception ignored) {
-                // No call log access: contacts alone still search fine.
+        for (CallLogStore.Row row : CallLogStore.get().snapshot()) {
+            if (row.digits.isEmpty()) {
+                continue;
+            }
+            Entry old = merged.get(row.digits);
+            if (old == null) {
+                merged.put(row.digits, new Entry(row.name, row.number, row.type, row.millis));
+            } else if (old.callType < 0) {
+                // Keep the contact's name, but remember the newest call.
+                merged.put(row.digits, new Entry(old.name, old.number, row.type, row.millis));
             }
         }
-
         return new ArrayList<>(merged.values());
     }
 

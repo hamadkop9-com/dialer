@@ -54,6 +54,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private FrameLayout content;
+    private HomeScreen home;
+    private ContactDetailScreen details;
     private CallLogScreen logScreen;
     private KeypadScreen keypad;
     private ContactsScreen contacts;
@@ -99,19 +101,33 @@ public class MainActivity extends AppCompatActivity {
         int p = Ui.dp(this, 6);
         bar.setPadding(p, p, p, p);
 
-        tabs = new TextView[4];
-        tabBars = new View[5];
-        tabs[0] = tabButton(bar, "السجل", 0);
-        tabs[1] = tabButton(bar, "الأرقام", 1);
-        tabs[2] = tabButton(bar, "جهات", 2);
-        tabs[3] = tabButton(bar, "رسائل", 3);
-        starTab = tabIcon(bar, Glyphs.STAR, 4);
+        tabs = new TextView[5];
+        tabBars = new View[6];
+        tabs[0] = tabButton(bar, "رئيسية", 0);
+        tabs[1] = tabButton(bar, "السجل", 1);
+        tabs[2] = tabButton(bar, "أرقام", 2);
+        tabs[3] = tabButton(bar, "جهات", 3);
+        tabs[4] = tabButton(bar, "رسائل", 4);
+        starTab = tabIcon(bar, Glyphs.STAR, 5);
 
         bottom.addView(bar);
         root.addView(bottom);
         setContentView(root);
 
-        logScreen = new CallLogScreen(this, this::requestDefault);
+        home = new HomeScreen(this, new HomeScreen.Opener() {
+            @Override
+            public void openNumber(String number) {
+                openDetails(number);
+            }
+
+            @Override
+            public void openLog() {
+                show(1);
+            }
+        });
+        details = new ContactDetailScreen(this, () -> {
+        });
+        logScreen = new CallLogScreen(this, this::requestDefault, this::openDetails);
         keypad = new KeypadScreen(this);
         contacts = new ContactsScreen(this);
         favourites = new FavoritesScreen(this);
@@ -132,10 +148,12 @@ public class MainActivity extends AppCompatActivity {
         // call, re-reads it. There is no refresh button any more.
         if (!firstResume && logScreen != null) {
             if (current == 0) {
+                home.show();
+            } else if (current == 1) {
                 logScreen.load();
-            } else if (current == 3) {
-                messages.load();
             } else if (current == 4) {
+                messages.load();
+            } else if (current == 5) {
                 favourites.load();
             }
         }
@@ -158,7 +176,7 @@ public class MainActivity extends AppCompatActivity {
         }
         // Tapped from the missed-call notification: show the missed calls.
         if (intent.getBooleanExtra(MissedCalls.EXTRA_MISSED, false)) {
-            show(0);
+            show(1);
             logScreen.showMissed();
             String callBack = intent.getStringExtra(MissedCalls.EXTRA_CALL_BACK);
             intent.removeExtra(MissedCalls.EXTRA_MISSED);
@@ -173,7 +191,7 @@ public class MainActivity extends AppCompatActivity {
             String number = data.getSchemeSpecificPart();
             if (number != null && !number.isEmpty()) {
                 keypad.setNumber(Uri.decode(number));
-                show(1);
+                show(2);
             }
         }
     }
@@ -189,7 +207,8 @@ public class MainActivity extends AppCompatActivity {
 
         TextView t = new TextView(this);
         t.setText(label);
-        t.setTextSize(13);
+        t.setTextSize(12);
+        t.setSingleLine(true);
         t.setGravity(Gravity.CENTER);
 
         View underline = new View(this);
@@ -200,7 +219,7 @@ public class MainActivity extends AppCompatActivity {
         underline.setBackground(Ui.underline(this, Ui.NEON));
         underline.setVisibility(View.INVISIBLE);
 
-        if (index == 0) {
+        if (index == 1) {
             // The call log tab carries the unread missed-call count.
             FrameLayout labelBox = new FrameLayout(this);
             labelBox.addView(t);
@@ -267,23 +286,29 @@ public class MainActivity extends AppCompatActivity {
 
     private void show(int index) {
         current = index;
+        if (details != null && details.isShowing()) {
+            details.hide();
+        }
         content.removeAllViews();
         View v;
         if (index == 0) {
+            v = home.getView();
+            home.show();
+        } else if (index == 1) {
             v = logScreen.getView();
             logScreen.load();
             // Seeing the log means the missed calls have been seen.
             MissedCalls.clear(this);
-        } else if (index == 1) {
+        } else if (index == 2) {
             v = keypad.getView();
-            // Fresh contacts and call log for the search, plus the permission the
-            // search needs the first time this screen opens.
+            // The search reads the in-memory caches; this also asks for the
+            // contacts permission the first time the tab opens.
             keypad.refresh();
             askContacts();
-        } else if (index == 2) {
+        } else if (index == 3) {
             v = contacts.getView();
             contacts.load();
-        } else if (index == 3) {
+        } else if (index == 4) {
             v = messages.getView();
             messages.load();
             askSms();
@@ -298,7 +323,7 @@ public class MainActivity extends AppCompatActivity {
         for (int i = 0; i < tabBars.length; i++) {
             tabBars[i].setVisibility(i == index ? View.VISIBLE : View.INVISIBLE);
         }
-        starTab.setImageDrawable(Glyphs.make(Glyphs.STAR, index == 4 ? Ui.NEON : Ui.DIM));
+        starTab.setImageDrawable(Glyphs.make(Glyphs.STAR, index == 5 ? Ui.NEON : Ui.DIM));
         updateMissedBadge();
     }
 
@@ -313,6 +338,19 @@ public class MainActivity extends AppCompatActivity {
         }
         missedBadge.setText(count > 99 ? "99+" : String.valueOf(count));
         missedBadge.setVisibility(View.VISIBLE);
+    }
+
+    /** Opens the details overlay on top of whatever tab is showing. */
+    private void openDetails(String number) {
+        if (details == null) {
+            return;
+        }
+        details.show(number);
+        if (details.getView().getParent() == null) {
+            content.addView(details.getView(), new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT));
+        }
     }
 
     private void dial(String number) {
@@ -375,6 +413,10 @@ public class MainActivity extends AppCompatActivity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         permRequestPending = false;
         if (requestCode == REQ_PERMS) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
+                    == PackageManager.PERMISSION_GRANTED) {
+                ContactsCache.get().invalidate();
+            }
             show(current);
         } else if (requestCode == REQ_SMS) {
             if (messages != null) {
@@ -385,6 +427,7 @@ public class MainActivity extends AppCompatActivity {
             // the call log alone.
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
                     == PackageManager.PERMISSION_GRANTED) {
+                ContactsCache.get().invalidate();
                 keypad.refresh();
             }
         }
@@ -392,8 +435,13 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     public void onBackPressed() {
+        // The details screen closes back to the tab it was opened from.
+        if (details != null && details.isShowing()) {
+            details.hide();
+            return;
+        }
         // Inside a conversation, back returns to the conversation list first.
-        if (current == 3 && messages != null && messages.goBack()) {
+        if (current == 4 && messages != null && messages.goBack()) {
             return;
         }
         super.onBackPressed();
@@ -401,6 +449,15 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        if (home != null) {
+            home.release();
+        }
+        if (logScreen != null) {
+            logScreen.release();
+        }
+        if (details != null) {
+            details.release();
+        }
         Fx.release();
         super.onDestroy();
     }
