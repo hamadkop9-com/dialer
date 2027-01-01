@@ -1,18 +1,17 @@
 package com.hamada.dialer;
 
 import android.Manifest;
+import android.app.role.RoleManager;
+import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.database.Cursor;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
-import android.provider.CallLog;
-import android.text.TextUtils;
+import android.telecom.TelecomManager;
 import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
-import android.widget.BaseAdapter;
-import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.ListView;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
@@ -20,37 +19,23 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
-import java.text.SimpleDateFormat;
-import java.util.ArrayList;
-import java.util.Date;
-import java.util.List;
-import java.util.Locale;
-
 public class MainActivity extends AppCompatActivity {
 
-    private static final int REQ_CALL_LOG = 100;
-    private static final int ID_SYM = 1;
-    private static final int ID_NAME = 2;
-    private static final int ID_META = 3;
+    private static final int REQ_PERMS = 10;
+    private static final int REQ_ROLE = 20;
 
-    private TextView status;
-    private final List<Call> calls = new ArrayList<>();
-    private CallAdapter adapter;
-    private int filter = -1;
+    private static final String[] PERMS = {
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.CALL_PHONE
+    };
 
-    private static class Call {
-        final String who;
-        final String when;
-        final long dur;
-        final int type;
-
-        Call(String who, String when, long dur, int type) {
-            this.who = who;
-            this.when = when;
-            this.dur = dur;
-            this.type = type;
-        }
-    }
+    private FrameLayout content;
+    private CallLogScreen logScreen;
+    private KeypadScreen keypad;
+    private ContactsScreen contacts;
+    private TextView[] tabs;
+    private int current = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -58,60 +43,106 @@ public class MainActivity extends AppCompatActivity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Ui.BG);
+
+        content = new FrameLayout(this);
+        root.addView(content, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setPadding(dp(8), dp(8), dp(8), dp(8));
+        bar.setBackgroundColor(Ui.SURFACE);
+        int p = Ui.dp(this, 6);
+        bar.setPadding(p, p, p, p);
 
-        addFilterButton(bar, "الكل", -1);
-        addFilterButton(bar, "صادرة", CallLog.Calls.OUTGOING_TYPE);
-        addFilterButton(bar, "واردة", CallLog.Calls.INCOMING_TYPE);
-        addFilterButton(bar, "فايتة", CallLog.Calls.MISSED_TYPE);
+        tabs = new TextView[3];
+        tabs[0] = tabButton("السجل", 0);
+        tabs[1] = tabButton("الأرقام", 1);
+        tabs[2] = tabButton("جهات", 2);
+        bar.addView(tabs[0]);
+        bar.addView(tabs[1]);
+        bar.addView(tabs[2]);
+
+        TextView star = new TextView(this);
+        star.setText("★");
+        star.setTextSize(16);
+        star.setTextColor(Ui.DIM);
+        int sp = Ui.dp(this, 10);
+        star.setPadding(sp, sp, sp, sp);
+        star.setOnClickListener(v -> requestDefault());
+        bar.addView(star);
 
         root.addView(bar);
-
-        status = new TextView(this);
-        status.setPadding(dp(16), dp(8), dp(16), dp(8));
-        root.addView(status);
-
-        ListView list = new ListView(this);
-        adapter = new CallAdapter();
-        list.setAdapter(adapter);
-        list.setDivider(null);
-        root.addView(list, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-
         setContentView(root);
-        ensurePermission();
+
+        logScreen = new CallLogScreen(this);
+        keypad = new KeypadScreen(this);
+        contacts = new ContactsScreen(this);
+
+        show(0);
+        askPerms();
+        handleIntent(getIntent());
     }
 
-    private int dp(int v) {
-        return (int) (v * getResources().getDisplayMetrics().density);
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleIntent(intent);
     }
 
-    private void addFilterButton(LinearLayout bar, String label, int type) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setAllCaps(false);
-        b.setLayoutParams(new LinearLayout.LayoutParams(0,
+    private void handleIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        Uri data = intent.getData();
+        if (data != null && "tel".equals(data.getScheme())) {
+            String number = data.getSchemeSpecificPart();
+            if (number != null && !number.isEmpty()) {
+                keypad.setNumber(Uri.decode(number));
+                show(1);
+            }
+        }
+    }
+
+    private TextView tabButton(String label, final int index) {
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextSize(14);
+        t.setGravity(Gravity.CENTER);
+        int pad = Ui.dp(this, 12);
+        t.setPadding(pad, pad, pad, pad);
+        t.setLayoutParams(new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        b.setOnClickListener(v -> {
-            filter = type;
-            loadCalls();
-        });
-        bar.addView(b);
+        t.setOnClickListener(v -> show(index));
+        return t;
     }
 
-    private void ensurePermission() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG)
-                == PackageManager.PERMISSION_GRANTED) {
-            loadCalls();
+    private void show(int index) {
+        current = index;
+        content.removeAllViews();
+        View v;
+        if (index == 0) {
+            v = logScreen.getView();
+            logScreen.load();
+        } else if (index == 1) {
+            v = keypad.getView();
         } else {
-            status.setText("محتاج صلاحية قراءة سجل المكالمات");
-            ActivityCompat.requestPermissions(this,
-                    new String[]{Manifest.permission.READ_CALL_LOG,
-                            Manifest.permission.READ_CONTACTS},
-                    REQ_CALL_LOG);
+            v = contacts.getView();
+            contacts.load();
+        }
+        content.addView(v);
+        for (int i = 0; i < tabs.length; i++) {
+            tabs[i].setTextColor(i == index ? Ui.NEON : Ui.DIM);
+        }
+    }
+
+    private void askPerms() {
+        for (String perm : PERMS) {
+            if (ContextCompat.checkSelfPermission(this, perm)
+                    != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, PERMS, REQ_PERMS);
+                return;
+            }
         }
     }
 
@@ -119,135 +150,27 @@ public class MainActivity extends AppCompatActivity {
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions,
                                            @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_CALL_LOG) {
-            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                loadCalls();
-            } else {
-                status.setText("من غير الصلاحية مش هقدر أقرا السجل");
-            }
+        if (requestCode == REQ_PERMS) {
+            show(current);
         }
     }
 
-    private void loadCalls() {
-        calls.clear();
-        String[] projection = new String[]{
-                CallLog.Calls.NUMBER,
-                CallLog.Calls.CACHED_NAME,
-                CallLog.Calls.TYPE,
-                CallLog.Calls.DATE,
-                CallLog.Calls.DURATION
-        };
-        String selection = filter == -1 ? null : CallLog.Calls.TYPE + " = ?";
-        String[] args = filter == -1 ? null : new String[]{String.valueOf(filter)};
-        SimpleDateFormat fmt = new SimpleDateFormat("dd/MM HH:mm", new Locale("ar"));
-
-        try (Cursor c = getContentResolver().query(CallLog.Calls.CONTENT_URI,
-                projection, selection, args, CallLog.Calls.DATE + " DESC")) {
-            if (c != null) {
-                int nNum = c.getColumnIndexOrThrow(CallLog.Calls.NUMBER);
-                int nName = c.getColumnIndexOrThrow(CallLog.Calls.CACHED_NAME);
-                int nType = c.getColumnIndexOrThrow(CallLog.Calls.TYPE);
-                int nDate = c.getColumnIndexOrThrow(CallLog.Calls.DATE);
-                int nDur = c.getColumnIndexOrThrow(CallLog.Calls.DURATION);
-                while (c.moveToNext() && calls.size() < 300) {
-                    String name = c.getString(nName);
-                    String num = c.getString(nNum);
-                    String who = (name != null && !name.isEmpty())
-                            ? name : (num == null ? "?" : num);
-                    calls.add(new Call(who,
-                            fmt.format(new Date(c.getLong(nDate))),
-                            c.getLong(nDur),
-                            c.getInt(nType)));
+    private void requestDefault() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                RoleManager rm = getSystemService(RoleManager.class);
+                if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_DIALER)
+                        && !rm.isRoleHeld(RoleManager.ROLE_DIALER)) {
+                    startActivityForResult(
+                            rm.createRequestRoleIntent(RoleManager.ROLE_DIALER), REQ_ROLE);
                 }
-            }
-        } catch (SecurityException e) {
-            status.setText("الصلاحية اتسحبت");
-            adapter.notifyDataSetChanged();
-            return;
-        }
-        status.setText(calls.size() + " مكالمة");
-        adapter.notifyDataSetChanged();
-    }
-
-    private String symbol(int type) {
-        switch (type) {
-            case CallLog.Calls.OUTGOING_TYPE:
-                return "↗";
-            case CallLog.Calls.INCOMING_TYPE:
-                return "↙";
-            case CallLog.Calls.MISSED_TYPE:
-                return "✖";
-            case CallLog.Calls.REJECTED_TYPE:
-                return "⊘";
-            case CallLog.Calls.BLOCKED_TYPE:
-                return "⊘";
-            default:
-                return "·";
-        }
-    }
-
-    private class CallAdapter extends BaseAdapter {
-
-        @Override
-        public int getCount() {
-            return calls.size();
-        }
-
-        @Override
-        public Object getItem(int position) {
-            return calls.get(position);
-        }
-
-        @Override
-        public long getItemId(int position) {
-            return position;
-        }
-
-        @Override
-        public View getView(int position, View convertView, ViewGroup parent) {
-            LinearLayout row;
-            if (convertView == null) {
-                row = new LinearLayout(MainActivity.this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
-                row.setPadding(dp(16), dp(12), dp(16), dp(12));
-
-                TextView sym = new TextView(MainActivity.this);
-                sym.setId(ID_SYM);
-                sym.setWidth(dp(28));
-                sym.setGravity(Gravity.CENTER);
-                sym.setTextSize(16);
-                row.addView(sym);
-
-                LinearLayout col = new LinearLayout(MainActivity.this);
-                col.setOrientation(LinearLayout.VERTICAL);
-                col.setLayoutParams(new LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                col.setPadding(dp(12), 0, 0, 0);
-
-                TextView name = new TextView(MainActivity.this);
-                name.setId(ID_NAME);
-                name.setTextSize(16);
-                name.setSingleLine(true);
-                name.setEllipsize(TextUtils.TruncateAt.END);
-
-                TextView meta = new TextView(MainActivity.this);
-                meta.setId(ID_META);
-                meta.setTextSize(12);
-                meta.setAlpha(0.6f);
-
-                col.addView(name);
-                col.addView(meta);
-                row.addView(col);
             } else {
-                row = (LinearLayout) convertView;
+                Intent i = new Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER);
+                i.putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME,
+                        getPackageName());
+                startActivity(i);
             }
-
-            Call c = calls.get(position);
-            ((TextView) row.findViewById(ID_SYM)).setText(symbol(c.type));
-            ((TextView) row.findViewById(ID_NAME)).setText(c.who);
-            ((TextView) row.findViewById(ID_META)).setText(c.when + "  ·  " + c.dur + " ث");
-            return row;
+        } catch (Exception ignored) {
         }
     }
 }
