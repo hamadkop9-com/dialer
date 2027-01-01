@@ -447,6 +447,15 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        // Back from «تثبيت تطبيقات غير معروفة»: carry on with the update.
+        if (requestCode == UpdateInstaller.REQ_UNKNOWN_SOURCES) {
+            UpdateInstaller.onSettingsReturn(this);
+        }
+    }
+
+    @Override
     public void onBackPressed() {
         // The details screen closes back to the tab it was opened from.
         if (diag != null && diag.isShowing()) {

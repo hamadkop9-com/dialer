@@ -556,11 +556,11 @@ final class UpdateChecker {
                 + "النسخة المثبتة: " + (TextUtils.isEmpty(installed) ? "؟" : installed) + "\n"
                 + "النسخة الجديدة: " + version);
         b.setCancelable(false);
-        b.setPositiveButton("نزّل النسخة الجديدة", new DialogInterface.OnClickListener() {
+        b.setPositiveButton("نزّل وثبّت", new DialogInterface.OnClickListener() {
             @Override
             public void onClick(DialogInterface dialog, int which) {
-                Log.d(TAG, "update accepted, opening " + downloadUrl);
-                openBrowser(activity, downloadUrl);
+                Log.d(TAG, "update accepted, installing " + version + " from " + downloadUrl);
+                UpdateInstaller.start(activity, version, downloadUrl);
             }
         });
         b.setNegativeButton("إغلاق التطبيق", new DialogInterface.OnClickListener() {

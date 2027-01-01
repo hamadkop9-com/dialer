@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- The downloaded update APK lives here; FileProvider hands the installer
+         a readable uri for it and nothing else is exposed. -->
+    <cache-path name="updates" path="update/" />
+</paths>
