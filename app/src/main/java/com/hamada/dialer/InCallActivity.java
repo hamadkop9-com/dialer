@@ -12,6 +12,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
@@ -38,18 +39,22 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * The in-call screen: the one place a call is driven from.
+ * The in-call screen.
  *
- * It shows the caller (photo or initial, name or number), a plain Arabic status
- * line, a running duration and the round neon controls. Incoming calls get the
- * green answer / red reject pair, and the proximity sensor blanks the screen
- * while the phone is against the ear.
+ * Two rules keep it from ever feeling stuck:
  *
- * All Telecom work goes through the {@link DialerInCallService}; nothing here
- * polls in a loop, and every failure path ends with the screen closing instead
- * of hanging.
+ * 1. The main thread never waits on Telecom. Every Call/InCallService call
+ *    (answer, reject, hang up, mute, route, DTMF, conference, new call) is
+ *    posted to a dedicated worker thread, so a slow or busy Telecom can not
+ *    freeze the UI.
+ * 2. The one-second timer only rewrites the timer text when the text actually
+ *    changes. Audio state arrives as a push from the InCallService instead of
+ *    being polled, and the button drawables are built once and swapped.
  */
 public class InCallActivity extends AppCompatActivity implements DialerInCallService.Listener {
+
+    private static final int MODE_DTMF = 0;
+    private static final int MODE_DIAL = 1;
 
     private LinearLayout identity;
     private FrameLayout avatarBox;
@@ -65,21 +70,31 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
     private LinearLayout incomingBar;
     private LinearLayout keypadPanel;
     private TextView dtmfView;
+    private LinearLayout dtmfFooter;
+    private LinearLayout dialFooter;
 
     private RoundButton muteButton;
     private RoundButton speakerButton;
+    private RoundButton mergeButton;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final StringBuilder dtmf = new StringBuilder();
+    private HandlerThread worker;
+    private Handler telecom;
 
-    private Call call;
+    private final StringBuilder dtmf = new StringBuilder();
+    private final StringBuilder dialed = new StringBuilder();
+    private int panelMode = MODE_DTMF;
+
+    private volatile Call call;
     private Call.Callback callback;
     private long activeSince = 0;
-    private boolean muted = false;
-    private boolean speaker = false;
     private boolean finishing = false;
+    private boolean audioPrimed = false;
     private int pickRetries = 0;
     private String shownNumber = "";
+    private String lastTimerText = "";
+    private String lastStateLabel = "";
+    private int timerVisibility = View.GONE;
     private PowerManager.WakeLock proximity;
 
     private final Runnable finishTask = new Runnable() {
@@ -89,11 +104,24 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         }
     };
 
+    /** Coalesces bursts of Telecom callbacks into one UI pass. */
+    private final Runnable updateTask = new Runnable() {
+        @Override
+        public void run() {
+            update();
+        }
+    };
+
+    private void requestUpdate() {
+        handler.removeCallbacks(updateTask);
+        handler.post(updateTask);
+    }
+
+    /** One second of work: the timer text only. */
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
             updateTimer();
-            syncAudio();
             if (activeSince > 0) {
                 handler.postDelayed(this, 1000);
             }
@@ -104,7 +132,6 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // An incoming call must be able to wake the phone and show over the keyguard.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true);
             setTurnScreenOn(true);
@@ -114,6 +141,13 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
+        worker = new HandlerThread("in-call-telecom");
+        worker.start();
+        telecom = new Handler(worker.getLooper());
+
+        // Nothing of ours may play audio while a call is up.
+        Fx.release();
+
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Ui.BG);
 
@@ -121,7 +155,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         column.setOrientation(LinearLayout.VERTICAL);
         column.setGravity(Gravity.CENTER_HORIZONTAL);
         int p = Ui.dp(this, 24);
-        column.setPadding(p, p, p, Ui.dp(this, 26));
+        column.setPadding(p, p, p, Ui.dp(this, 22));
         root.addView(column, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
@@ -135,7 +169,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         avatarBox = new FrameLayout(this);
         avatarBox.setBackground(Ui.ring(this, Ui.NEON, 1.6f));
         avatarBox.setLayoutParams(new LinearLayout.LayoutParams(
-                Ui.dp(this, 96), Ui.dp(this, 96)));
+                Ui.dp(this, 92), Ui.dp(this, 92)));
 
         avatarPhoto = new ImageView(this);
         avatarPhoto.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -154,7 +188,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         photoLp.setMargins(inset, inset, inset, inset);
         avatarBox.addView(avatarPhoto, photoLp);
 
-        avatarLetter = Ui.label(this, "", 38, Ui.NEON);
+        avatarLetter = Ui.label(this, "", 36, Ui.NEON);
         avatarLetter.setGravity(Gravity.CENTER);
         avatarLetter.setTypeface(Typeface.DEFAULT_BOLD);
         avatarBox.addView(avatarLetter, new FrameLayout.LayoutParams(
@@ -162,7 +196,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
                 FrameLayout.LayoutParams.MATCH_PARENT));
         identity.addView(avatarBox);
 
-        nameView = Ui.label(this, "", 28, Ui.TEXT);
+        nameView = Ui.label(this, "", 27, Ui.TEXT);
         nameView.setGravity(Gravity.CENTER);
         nameView.setTypeface(Typeface.DEFAULT_BOLD);
         nameView.setSingleLine(true);
@@ -170,7 +204,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        nameLp.topMargin = Ui.dp(this, 18);
+        nameLp.topMargin = Ui.dp(this, 16);
         identity.addView(nameView, nameLp);
 
         numberView = Ui.label(this, "", 15, Ui.DIM);
@@ -203,7 +237,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         LinearLayout.LayoutParams stateLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        stateLp.topMargin = Ui.dp(this, 18);
+        stateLp.topMargin = Ui.dp(this, 16);
         identity.addView(stateView, stateLp);
 
         timerView = Ui.label(this, "", 13, Ui.DIM);
@@ -226,7 +260,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
 
         column.addView(spacer(1f));
 
-        // ---- in-call controls: mute, speaker, keypad, and the red end button ----
+        // ---- in-call controls ----
         inCallBar = new LinearLayout(this);
         inCallBar.setOrientation(LinearLayout.VERTICAL);
         inCallBar.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -234,44 +268,53 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         LinearLayout toggles = new LinearLayout(this);
         toggles.setOrientation(LinearLayout.HORIZONTAL);
         toggles.setGravity(Gravity.CENTER);
-        muteButton = roundButton(Glyphs.MIC_OFF, "كتم", 62, this::toggleMute);
-        speakerButton = roundButton(Glyphs.SPEAKER, "مكبر", 62, this::toggleSpeaker);
-        RoundButton pad = roundButton(Glyphs.KEYPAD, "لوحة", 62, this::toggleKeypad);
+        muteButton = roundButton(Glyphs.MIC_OFF, "كتم", 56, Ui.RED, this::toggleMute);
+        speakerButton = roundButton(Glyphs.SPEAKER, "مكبر", 56, Ui.GREEN, this::toggleSpeaker);
+        RoundButton pad = roundButton(Glyphs.KEYPAD, "لوحة", 56, Ui.NEON, this::toggleKeypad);
+        RoundButton addCall = roundButton(Glyphs.PERSON_ADD, "إضافة", 56, Ui.NEON, this::openAddCall);
         toggles.addView(muteButton.box);
         toggles.addView(speakerButton.box);
         toggles.addView(pad.box);
+        toggles.addView(addCall.box);
         inCallBar.addView(toggles, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        RoundButton end = roundButton(Glyphs.HANGUP, "إنهاء", 74, this::hangup);
-        LinearLayout.LayoutParams endLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+        LinearLayout endRow = new LinearLayout(this);
+        endRow.setOrientation(LinearLayout.HORIZONTAL);
+        endRow.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams endRowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        endLp.gravity = Gravity.CENTER_HORIZONTAL;
-        endLp.topMargin = Ui.dp(this, 20);
-        end.box.setLayoutParams(endLp);
-        end.icon.setImageDrawable(Glyphs.make(Glyphs.HANGUP, Ui.RED));
+        endRowLp.topMargin = Ui.dp(this, 14);
+
+        mergeButton = roundButton(Glyphs.CALL_MERGE, "دمج", 60, Ui.GREEN, this::mergeCalls);
+        mergeButton.box.setVisibility(View.GONE);
+        endRow.addView(mergeButton.box);
+
+        RoundButton end = roundButton(Glyphs.HANGUP, "إنهاء", 72, Ui.RED, this::hangup);
         end.circle.setBackground(Ui.ring(this, Ui.RED, 1.8f));
+        end.icon.setImageDrawable(Glyphs.make(Glyphs.HANGUP, Ui.RED));
         end.label.setTextColor(Ui.RED);
-        inCallBar.addView(end.box);
+        endRow.addView(end.box);
+        inCallBar.addView(endRow, endRowLp);
 
         column.addView(inCallBar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // ---- incoming controls: reject and answer ----
+        // ---- incoming controls ----
         incomingBar = new LinearLayout(this);
         incomingBar.setOrientation(LinearLayout.HORIZONTAL);
         incomingBar.setGravity(Gravity.CENTER);
         incomingBar.setVisibility(View.GONE);
-        RoundButton reject = roundButton(Glyphs.HANGUP, "رفض", 74, this::reject);
-        reject.icon.setImageDrawable(Glyphs.make(Glyphs.HANGUP, Ui.RED));
+        RoundButton reject = roundButton(Glyphs.HANGUP, "رفض", 74, Ui.RED, this::reject);
         reject.circle.setBackground(Ui.ring(this, Ui.RED, 1.8f));
+        reject.icon.setImageDrawable(Glyphs.make(Glyphs.HANGUP, Ui.RED));
         reject.label.setTextColor(Ui.RED);
-        RoundButton answer = roundButton(Glyphs.CALL, "رد", 74, this::answer);
-        answer.icon.setImageDrawable(Glyphs.make(Glyphs.CALL, Ui.GREEN));
+        RoundButton answer = roundButton(Glyphs.CALL, "رد", 74, Ui.GREEN, this::answer);
         answer.circle.setBackground(Ui.ring(this, Ui.GREEN, 1.8f));
+        answer.icon.setImageDrawable(Glyphs.make(Glyphs.CALL, Ui.GREEN));
         answer.label.setTextColor(Ui.GREEN);
         incomingBar.addView(reject.box);
         incomingBar.addView(answer.box);
@@ -299,11 +342,24 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         ImageView icon;
         TextView label;
         String glyph;
+        int onColor;
+        android.graphics.drawable.Drawable iconOff;
+        android.graphics.drawable.Drawable iconOn;
+        android.graphics.drawable.Drawable ringOff;
+        android.graphics.drawable.Drawable ringOn;
+        boolean on;
     }
 
-    private RoundButton roundButton(String glyph, String label, int sizeDp, Runnable action) {
+    /**
+     * A round neon button. Its four drawables are built once here, so toggling
+     * a state only swaps a reference instead of parsing paths and building
+     * gradients again.
+     */
+    private RoundButton roundButton(String glyph, String label, int sizeDp,
+                                    int onColor, Runnable action) {
         RoundButton b = new RoundButton();
         b.glyph = glyph;
+        b.onColor = onColor;
 
         b.box = new LinearLayout(this);
         b.box.setOrientation(LinearLayout.VERTICAL);
@@ -312,13 +368,17 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         b.circle = new FrameLayout(this);
-        b.circle.setBackground(Ui.ring(this, Ui.NEON, 1.5f));
+        b.ringOff = Ui.ring(this, Ui.NEON, 1.5f);
+        b.ringOn = Ui.ring(this, onColor, 2.2f);
+        b.circle.setBackground(b.ringOff);
         b.circle.setLayoutParams(new LinearLayout.LayoutParams(
                 Ui.dp(this, sizeDp), Ui.dp(this, sizeDp)));
 
         int iconSize = Math.round(sizeDp * 0.42f);
+        b.iconOff = Glyphs.make(glyph, Ui.NEON);
+        b.iconOn = Glyphs.make(glyph, onColor);
         b.icon = new ImageView(this);
-        b.icon.setImageDrawable(Glyphs.make(glyph, Ui.NEON));
+        b.icon.setImageDrawable(b.iconOff);
         b.icon.setLayoutParams(new FrameLayout.LayoutParams(
                 Ui.dp(this, iconSize), Ui.dp(this, iconSize), Gravity.CENTER));
         b.circle.addView(b.icon);
@@ -329,10 +389,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
 
         b.box.addView(b.circle);
         b.box.addView(b.label);
-        b.box.setOnClickListener(v -> {
-            Fx.tick();
-            action.run();
-        });
+        b.box.setOnClickListener(v -> action.run());
         return b;
     }
 
@@ -364,14 +421,11 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
                 key.setGravity(Gravity.CENTER);
                 key.setBackground(Ui.touchable(this, Ui.CARD, Ui.NEON, 14));
                 LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(0,
-                        Ui.dp(this, 52), 1f);
+                        Ui.dp(this, 50), 1f);
                 int m = Ui.dp(this, 4);
                 klp.setMargins(m, m, m, m);
                 key.setLayoutParams(klp);
-                key.setOnClickListener(v -> {
-                    Fx.digit(ch);
-                    sendDtmf(ch);
-                });
+                key.setOnClickListener(v -> onKey(ch));
                 row.addView(key);
             }
             panel.addView(row, new LinearLayout.LayoutParams(
@@ -379,13 +433,42 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
                     LinearLayout.LayoutParams.WRAP_CONTENT));
         }
 
+        // Footer for the DTMF pad (during a call) ...
+        dtmfFooter = new LinearLayout(this);
+        dtmfFooter.setOrientation(LinearLayout.HORIZONTAL);
+        dtmfFooter.setGravity(Gravity.CENTER);
         TextView done = Ui.label(this, "تم", 14, Ui.NEON);
         done.setGravity(Gravity.CENTER);
         done.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 4));
-        done.setOnClickListener(v -> toggleKeypad());
-        panel.addView(done, new LinearLayout.LayoutParams(
+        done.setOnClickListener(v -> closePanel());
+        dtmfFooter.addView(done, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
+        panel.addView(dtmfFooter, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // ... and for the "add a call" pad, where the keys build a number.
+        dialFooter = new LinearLayout(this);
+        dialFooter.setOrientation(LinearLayout.HORIZONTAL);
+        dialFooter.setGravity(Gravity.CENTER);
+        dialFooter.setVisibility(View.GONE);
+        TextView cancel = Ui.label(this, "إلغاء", 14, Ui.DIM);
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 4));
+        cancel.setOnClickListener(v -> closePanel());
+        TextView place = Ui.label(this, "اتصال", 15, Ui.GREEN);
+        place.setGravity(Gravity.CENTER);
+        place.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 4));
+        place.setOnClickListener(v -> placeNewCall());
+        dialFooter.addView(cancel, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        dialFooter.addView(place, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        panel.addView(dialFooter, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
         return panel;
     }
 
@@ -396,6 +479,16 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         super.onResume();
         DialerInCallService.setListener(this);
         pickCall();
+        if (activeSince > 0) {
+            handler.removeCallbacks(tick);
+            handler.post(tick);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        handler.removeCallbacks(tick);
+        super.onPause();
     }
 
     @Override
@@ -410,16 +503,18 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
     }
 
     @Override
+    public void onAudioStateChanged() {
+        handler.post(this::syncAudio);
+    }
+
+    @Override
     public void onServiceGone() {
-        // The service is going away. If Telecom still has a call for us the
-        // retry in pickCall picks it up again; otherwise the screen closes.
         handler.postDelayed(this::pickCall, 200);
     }
 
     private void pickCall() {
         List<Call> calls = DialerInCallService.calls();
         if (calls == null) {
-            // The service may still be starting; retry a few times, then give up.
             if (pickRetries++ < 8) {
                 handler.postDelayed(this::pickCall, 250);
             } else {
@@ -434,7 +529,7 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
             if (call != null) {
                 call = null;
                 stateView.setText("انتهت");
-                timerView.setVisibility(View.GONE);
+                setTimerVisible(false);
                 inCallBar.setVisibility(View.GONE);
                 incomingBar.setVisibility(View.GONE);
                 keypadPanel.setVisibility(View.GONE);
@@ -452,7 +547,6 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         update();
     }
 
-    /** A ringing call wins, otherwise the first call that is still alive. */
     private static Call choose(List<Call> calls) {
         if (calls == null || calls.isEmpty()) {
             return null;
@@ -481,12 +575,18 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         }
         call = c;
         activeSince = 0;
-        muted = false;
-        speaker = false;
+        audioPrimed = false;
+        lastTimerText = "";
+        lastStateLabel = "";
         callback = new Call.Callback() {
             @Override
             public void onStateChanged(Call changed, int state) {
-                runOnUiThread(InCallActivity.this::update);
+                runOnUiThread(InCallActivity.this::requestUpdate);
+            }
+
+            @Override
+            public void onDetailsChanged(Call changed, Call.Details details) {
+                runOnUiThread(InCallActivity.this::requestUpdate);
             }
         };
         try {
@@ -496,10 +596,11 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
     }
 
     private void update() {
-        if (call == null) {
+        Call current = call;
+        if (current == null) {
             return;
         }
-        Call.Details details = call.getDetails();
+        Call.Details details = current.getDetails();
         String number = "";
         if (details != null && details.getHandle() != null) {
             String s = details.getHandle().getSchemeSpecificPart();
@@ -513,23 +614,33 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
             lookupContact(number);
         }
 
-        int state = call.getState();
+        int state = current.getState();
         boolean ringing = state == Call.STATE_RINGING || state == Call.STATE_SIMULATED_RINGING;
         boolean ended = state == Call.STATE_DISCONNECTED || state == Call.STATE_DISCONNECTING;
 
-        stateView.setText(stateLabel(state));
+        String label = stateLabel(state);
+        if (!label.equals(lastStateLabel)) {
+            lastStateLabel = label;
+            stateView.setText(label);
+        }
         if (ringing && keypadPanel.getVisibility() == View.VISIBLE) {
-            toggleKeypad();
+            closePanel();
         }
         incomingBar.setVisibility(ringing ? View.VISIBLE : View.GONE);
         inCallBar.setVisibility(ringing || ended ? View.GONE : View.VISIBLE);
+
+        if (state == Call.STATE_DIALING || state == Call.STATE_CONNECTING
+                || state == Call.STATE_ACTIVE || state == Call.STATE_AUDIO_PROCESSING) {
+            primeAudioOnce();
+        }
 
         if (state == Call.STATE_ACTIVE || state == Call.STATE_AUDIO_PROCESSING) {
             if (activeSince == 0) {
                 activeSince = SystemClock.elapsedRealtime();
             }
             acquireProximity();
-            startTicker();
+            handler.removeCallbacks(tick);
+            handler.post(tick);
         } else if (state == Call.STATE_HOLDING) {
             releaseProximity();
         }
@@ -537,14 +648,44 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         if (ended) {
             releaseProximity();
             handler.removeCallbacks(tick);
-            timerView.setVisibility(View.GONE);
+            setTimerVisible(false);
             if (state == Call.STATE_DISCONNECTED) {
                 scheduleFinish();
             }
+        } else {
+            updateTimer();
         }
 
-        updateTimer();
+        updateMergeButton();
         syncAudio();
+    }
+
+    /** Earpiece + unmuted at the start of a call; never touched again after that. */
+    private void primeAudioOnce() {
+        if (audioPrimed) {
+            return;
+        }
+        audioPrimed = true;
+        DialerInCallService svc = DialerInCallService.instance;
+        if (svc != null) {
+            onTelecom(svc::primeAudioForCall);
+        }
+    }
+
+    private void updateMergeButton() {
+        List<Call> calls = DialerInCallService.calls();
+        int live = 0;
+        if (calls != null) {
+            for (Call c : calls) {
+                int s = c.getState();
+                if (s != Call.STATE_DISCONNECTED && s != Call.STATE_DISCONNECTING) {
+                    live++;
+                }
+            }
+        }
+        if (mergeButton != null) {
+            mergeButton.box.setVisibility(live >= 2 ? View.VISIBLE : View.GONE);
+        }
     }
 
     /** Every Call.State gets a plain Arabic line; none of them falls back to "...". */
@@ -585,19 +726,26 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
 
     // ---- timer --------------------------------------------------------------
 
-    private void startTicker() {
-        handler.removeCallbacks(tick);
-        handler.post(tick);
-    }
-
     private void updateTimer() {
         if (activeSince == 0) {
-            timerView.setVisibility(View.GONE);
+            setTimerVisible(false);
             return;
         }
         long seconds = Math.max(0, (SystemClock.elapsedRealtime() - activeSince) / 1000);
-        timerView.setText(duration(seconds));
-        timerView.setVisibility(View.VISIBLE);
+        String text = duration(seconds);
+        if (!text.equals(lastTimerText)) {
+            lastTimerText = text;
+            timerView.setText(text);
+        }
+        setTimerVisible(true);
+    }
+
+    private void setTimerVisible(boolean visible) {
+        int want = visible ? View.VISIBLE : View.GONE;
+        if (timerVisibility != want) {
+            timerVisibility = want;
+            timerView.setVisibility(want);
+        }
     }
 
     private static String duration(long seconds) {
@@ -640,7 +788,6 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
         return "#";
     }
 
-    /** Looks the number up in contacts on a worker thread: name, saved flag, photo. */
     private void lookupContact(final String number) {
         if (TextUtils.isEmpty(number)) {
             return;
@@ -715,75 +862,114 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
 
     // ---- actions ------------------------------------------------------------
 
+    /** Every Telecom mutation runs here, never on the main thread. */
+    private void onTelecom(Runnable action) {
+        Handler h = telecom;
+        if (h == null) {
+            return;
+        }
+        h.post(() -> {
+            try {
+                action.run();
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
     private void answer() {
-        try {
+        final Call current = call;
+        if (current != null) {
+            onTelecom(() -> current.answer(VideoProfile.STATE_AUDIO_ONLY));
+        }
+        onTelecom(() -> {
             if (call != null) {
-                call.answer(VideoProfile.STATE_AUDIO_ONLY);
                 return;
             }
-        } catch (Exception ignored) {
-            // fall through to Telecom
-        }
-        try {
             TelecomManager tm = (TelecomManager) getSystemService(TELECOM_SERVICE);
             if (tm != null) {
                 tm.acceptRingingCall();
             }
-        } catch (Exception ignored) {
-        }
+        });
     }
 
     private void reject() {
-        try {
-            if (call != null) {
-                call.reject(false, null);
-            }
-        } catch (Exception ignored) {
+        final Call current = call;
+        if (current == null) {
+            scheduleFinish();
+            return;
         }
-        scheduleFinish();
+        // The screen closes on the state change / onCallRemoved, not before, so
+        // a slow reject never leaves a live call without a screen.
+        onTelecom(() -> current.reject(false, null));
     }
 
     private void hangup() {
-        try {
-            if (call != null) {
-                call.disconnect();
-            }
-        } catch (Exception ignored) {
+        final Call current = call;
+        if (current == null) {
+            scheduleFinish();
+            return;
         }
-        scheduleFinish();
+        onTelecom(current::disconnect);
+    }
+
+    private void mergeCalls() {
+        List<Call> calls = DialerInCallService.calls();
+        if (calls == null || calls.size() < 2) {
+            return;
+        }
+        final Call first = call;
+        Call other = null;
+        for (Call c : calls) {
+            if (c != first) {
+                other = c;
+                break;
+            }
+        }
+        if (first == null || other == null) {
+            return;
+        }
+        final Call second = other;
+        onTelecom(() -> first.conference(second));
+        closePanel();
+    }
+
+    private void placeNewCall() {
+        String num = dialed.toString().trim();
+        if (num.isEmpty()) {
+            return;
+        }
+        final Uri uri = Uri.parse("tel:" + Uri.encode(num));
+        onTelecom(() -> {
+            TelecomManager tm = (TelecomManager) getSystemService(TELECOM_SERVICE);
+            if (tm != null) {
+                // Telecom puts the call that is up now on hold by itself.
+                tm.placeCall(uri, new Bundle());
+            }
+        });
+        closePanel();
     }
 
     private void toggleMute() {
+        // Flip the UI first so the button always answers the finger, then tell
+        // Telecom from the worker thread.
+        muteButton.on = !muteButton.on;
+        paintToggle(muteButton);
+        final boolean want = muteButton.on;
         DialerInCallService svc = DialerInCallService.instance;
-        if (svc == null) {
-            return;
+        if (svc != null) {
+            onTelecom(() -> svc.setMuted(want));
         }
-        muted = !muted;
-        try {
-            svc.setMuted(muted);
-        } catch (Exception ignored) {
-        }
-        paintToggle(muteButton, muted, Ui.RED);
     }
 
     private void toggleSpeaker() {
+        speakerButton.on = !speakerButton.on;
+        paintToggle(speakerButton);
+        final boolean want = speakerButton.on;
         DialerInCallService svc = DialerInCallService.instance;
-        if (svc == null) {
-            return;
+        if (svc != null) {
+            onTelecom(() -> svc.setAudioRoute(want
+                    ? CallAudioState.ROUTE_SPEAKER : CallAudioState.ROUTE_EARPIECE));
         }
-        CallAudioState state = null;
-        try {
-            state = svc.getCallAudioState();
-        } catch (Exception ignored) {
-        }
-        boolean on = state != null && state.getRoute() == CallAudioState.ROUTE_SPEAKER;
-        try {
-            svc.setAudioRoute(on ? CallAudioState.ROUTE_EARPIECE
-                    : CallAudioState.ROUTE_SPEAKER);
-        } catch (Exception ignored) {
-        }
-        speaker = !on;
-        paintToggle(speakerButton, speaker, Ui.GREEN);
     }
 
     private void syncAudio() {
@@ -796,52 +982,85 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
             state = svc.getCallAudioState();
         } catch (Exception ignored) {
         }
-        if (state != null) {
-            muted = state.isMuted();
-            speaker = state.getRoute() == CallAudioState.ROUTE_SPEAKER;
+        if (state == null) {
+            return;
         }
-        paintToggle(muteButton, muted, Ui.RED);
-        paintToggle(speakerButton, speaker, Ui.GREEN);
+        // Take the truth from Telecom instead of assuming what we asked for.
+        boolean mute = state.isMuted();
+        boolean loud = state.getRoute() == CallAudioState.ROUTE_SPEAKER;
+        if (muteButton.on != mute) {
+            muteButton.on = mute;
+            paintToggle(muteButton);
+        }
+        if (speakerButton.on != loud) {
+            speakerButton.on = loud;
+            paintToggle(speakerButton);
+        }
     }
 
-    private void paintToggle(RoundButton button, boolean on, int onColor) {
+    /** Swaps pre-built drawables; no allocation, no layout pass. */
+    private void paintToggle(RoundButton button) {
         if (button == null) {
             return;
         }
-        int color = on ? onColor : Ui.NEON;
-        button.icon.setImageDrawable(Glyphs.make(button.glyph, color));
-        button.circle.setBackground(Ui.ring(this, color, on ? 2.2f : 1.5f));
-        button.label.setTextColor(on ? onColor : Ui.DIM);
+        button.icon.setImageDrawable(button.on ? button.iconOn : button.iconOff);
+        button.circle.setBackground(button.on ? button.ringOn : button.ringOff);
+        button.label.setTextColor(button.on ? button.onColor : Ui.DIM);
     }
 
-    private void toggleKeypad() {
-        boolean show = keypadPanel.getVisibility() != View.VISIBLE;
-        keypadPanel.setVisibility(show ? View.VISIBLE : View.GONE);
-        identity.setVisibility(show ? View.GONE : View.VISIBLE);
-        if (!show) {
-            dtmf.setLength(0);
-            dtmfView.setText("");
+    private void onKey(char ch) {
+        if (panelMode == MODE_DIAL) {
+            if (dialed.length() < 20) {
+                dialed.append(ch);
+            }
+            dtmfView.setText(dialed.toString());
+            return;
         }
+        sendDtmf(ch);
     }
 
     private void sendDtmf(char ch) {
-        if (call == null) {
+        final Call current = call;
+        if (current == null) {
             return;
         }
         dtmf.append(ch);
         dtmfView.setText(dtmf.toString());
-        try {
-            call.playDtmfTone(ch);
-            handler.postDelayed(() -> {
-                try {
-                    if (call != null) {
-                        call.stopDtmfTone();
-                    }
-                } catch (Exception ignored) {
-                }
-            }, 180);
-        } catch (Exception ignored) {
+        onTelecom(() -> {
+            current.playDtmfTone(ch);
+            handler.postDelayed(() -> onTelecom(current::stopDtmfTone), 180);
+        });
+    }
+
+    private void openAddCall() {
+        openPanel(MODE_DIAL);
+    }
+
+    private void toggleKeypad() {
+        if (keypadPanel.getVisibility() == View.VISIBLE) {
+            closePanel();
+        } else {
+            openPanel(MODE_DTMF);
         }
+    }
+
+    private void openPanel(int mode) {
+        panelMode = mode;
+        dtmf.setLength(0);
+        dialed.setLength(0);
+        dtmfView.setText("");
+        dtmfFooter.setVisibility(mode == MODE_DTMF ? View.VISIBLE : View.GONE);
+        dialFooter.setVisibility(mode == MODE_DIAL ? View.VISIBLE : View.GONE);
+        keypadPanel.setVisibility(View.VISIBLE);
+        identity.setVisibility(View.GONE);
+    }
+
+    private void closePanel() {
+        keypadPanel.setVisibility(View.GONE);
+        identity.setVisibility(View.VISIBLE);
+        dtmf.setLength(0);
+        dialed.setLength(0);
+        dtmfView.setText("");
     }
 
     private void addToContacts() {
@@ -890,11 +1109,11 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
     @Override
     public void onBackPressed() {
         if (keypadPanel.getVisibility() == View.VISIBLE) {
-            toggleKeypad();
+            closePanel();
             return;
         }
-        // There is no other way back to a live call, so the screen stays put.
-        if (call == null || call.getState() == Call.STATE_DISCONNECTED) {
+        Call current = call;
+        if (current == null || current.getState() == Call.STATE_DISCONNECTED) {
             super.onBackPressed();
         }
     }
@@ -909,6 +1128,15 @@ public class InCallActivity extends AppCompatActivity implements DialerInCallSer
                 call.unregisterCallback(callback);
             } catch (Exception ignored) {
             }
+        }
+        Handler h = telecom;
+        telecom = null;
+        if (h != null) {
+            h.removeCallbacksAndMessages(null);
+        }
+        if (worker != null) {
+            worker.quitSafely();
+            worker = null;
         }
         super.onDestroy();
     }

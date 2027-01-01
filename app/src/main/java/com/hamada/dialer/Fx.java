@@ -10,10 +10,12 @@ final class Fx {
     private Fx() {
     }
 
+    // UI feedback only, and on the system stream: the app must never hold a
+    // music track open while a call is up, or the call audio path can suffer.
     private static ToneGenerator tone() {
         if (tg == null) {
             try {
-                tg = new ToneGenerator(AudioManager.STREAM_MUSIC, 60);
+                tg = new ToneGenerator(AudioManager.STREAM_SYSTEM, 60);
             } catch (Exception e) {
                 tg = null;
             }

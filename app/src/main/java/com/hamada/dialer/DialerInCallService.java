@@ -2,6 +2,7 @@ package com.hamada.dialer;
 
 import android.content.Intent;
 import android.telecom.Call;
+import android.telecom.CallAudioState;
 import android.telecom.InCallService;
 
 import java.util.List;
@@ -18,6 +19,8 @@ public class DialerInCallService extends InCallService {
     /** The call screen listens here so it never has to poll for changes. */
     interface Listener {
         void onCallsChanged();
+
+        void onAudioStateChanged();
 
         void onServiceGone();
     }
@@ -55,8 +58,33 @@ public class DialerInCallService extends InCallService {
     @Override
     public void onCallAdded(Call call) {
         super.onCallAdded(call);
+        primeAudioForCall();
         showCallScreen();
         notifyChanged();
+    }
+
+    /**
+     * Puts a fresh call on the earpiece, unmuted. Without an explicit route the
+     * audio path can be left undefined on some devices, which is how the
+     * ringback of an outgoing call ends up silent.
+     *
+     * A connected headset keeps its route; a later press on the speaker button
+     * is never undone because this only runs when a call is added.
+     */
+    void primeAudioForCall() {
+        try {
+            setMuted(false);
+        } catch (Exception ignored) {
+        }
+        try {
+            CallAudioState state = getCallAudioState();
+            int route = state == null ? CallAudioState.ROUTE_EARPIECE : state.getRoute();
+            if (route != CallAudioState.ROUTE_BLUETOOTH
+                    && route != CallAudioState.ROUTE_WIRED_HEADSET) {
+                setAudioRoute(CallAudioState.ROUTE_EARPIECE);
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -69,6 +97,15 @@ public class DialerInCallService extends InCallService {
     public void onBringToForeground(boolean showDialing) {
         super.onBringToForeground(showDialing);
         showCallScreen();
+    }
+
+    @Override
+    public void onCallAudioStateChanged(CallAudioState state) {
+        super.onCallAudioStateChanged(state);
+        Listener l = listener;
+        if (l != null) {
+            l.onAudioStateChanged();
+        }
     }
 
     private void showCallScreen() {

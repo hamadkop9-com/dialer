@@ -5,12 +5,17 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.CallLog;
 import android.provider.ContactsContract;
+import android.telecom.PhoneAccount;
+import android.telecom.PhoneAccountHandle;
+import android.telecom.TelecomManager;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -68,6 +73,11 @@ public class KeypadScreen {
     private final List<Entry> entries = new ArrayList<>();
     /** What the list shows right now (main thread only). */
     private final List<Entry> hits = new ArrayList<>();
+    /** One entry per SIM; only used when the phone really has more than one. */
+    private final List<PhoneAccountHandle> accounts = new ArrayList<>();
+    private final LinearLayout simBar;
+    private int selectedAccount = 0;
+    private boolean loadingAccounts = false;
 
     private boolean loading = false;
     private boolean reloadWanted = false;
@@ -142,6 +152,17 @@ public class KeypadScreen {
 
         root.addView(displayCard);
 
+        // SIM picker: stays hidden unless the phone exposes more than one line.
+        simBar = new LinearLayout(ctx);
+        simBar.setOrientation(LinearLayout.HORIZONTAL);
+        simBar.setGravity(Gravity.CENTER_VERTICAL);
+        simBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams simLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        simLp.setMargins(Ui.dp(ctx, 4), 0, Ui.dp(ctx, 4), Ui.dp(ctx, 4));
+        root.addView(simBar, simLp);
+
         String[][] keys = {
                 {"1", ""}, {"2", "ABC"}, {"3", "DEF"},
                 {"4", "GHI"}, {"5", "JKL"}, {"6", "MNO"},
@@ -189,6 +210,7 @@ public class KeypadScreen {
         root.addView(bottom);
 
         refresh();
+        loadAccounts();
     }
 
     private View keyCell(String digit, String sub) {
@@ -237,6 +259,7 @@ public class KeypadScreen {
      * into the in-memory list. Safe to call on every visit to the screen.
      */
     public void refresh() {
+        loadAccounts();
         if (loading) {
             reloadWanted = true;
             return;
@@ -486,6 +509,9 @@ public class KeypadScreen {
     }
 
     private void dial(String number, String action) {
+        if (Intent.ACTION_CALL.equals(action) && placeOnSelectedAccount(number)) {
+            return;
+        }
         try {
             Intent i = new Intent(action, Uri.parse("tel:" + Uri.encode(number)));
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -496,6 +522,128 @@ public class KeypadScreen {
     }
 
     // ---- helpers ------------------------------------------------------------
+
+    // ---- SIM choice ---------------------------------------------------------
+
+    private void loadAccounts() {
+        if (loadingAccounts) {
+            return;
+        }
+        loadingAccounts = true;
+        new Thread(() -> {
+            List<PhoneAccountHandle> found = new ArrayList<>();
+            try {
+                TelecomManager tm =
+                        (TelecomManager) ctx.getSystemService(Context.TELECOM_SERVICE);
+                if (tm != null) {
+                    List<PhoneAccountHandle> list = tm.getCallCapablePhoneAccounts();
+                    if (list != null) {
+                        found.addAll(list);
+                    }
+                }
+            } catch (Throwable ignored) {
+                // No permission or no telephony: keep the single-line behaviour.
+            }
+            final List<PhoneAccountHandle> ready = found;
+            handler.post(() -> {
+                loadingAccounts = false;
+                applyAccounts(ready);
+            });
+        }, "sim-accounts").start();
+    }
+
+    private void applyAccounts(List<PhoneAccountHandle> found) {
+        accounts.clear();
+        accounts.addAll(found);
+        simBar.removeAllViews();
+        if (accounts.size() < 2) {
+            simBar.setVisibility(View.GONE);
+            return;
+        }
+        if (selectedAccount >= accounts.size()) {
+            selectedAccount = 0;
+        }
+        for (int i = 0; i < accounts.size(); i++) {
+            final int index = i;
+            TextView chip = Ui.label(ctx, accountLabel(accounts.get(i), i), 12, Ui.DIM);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 7), Ui.dp(ctx, 12), Ui.dp(ctx, 7));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            int m = Ui.dp(ctx, 4);
+            lp.setMargins(m, 0, m, 0);
+            chip.setLayoutParams(lp);
+            chip.setOnClickListener(v -> {
+                selectedAccount = index;
+                Fx.tick();
+                paintSims();
+            });
+            simBar.addView(chip);
+        }
+        simBar.setVisibility(View.VISIBLE);
+        paintSims();
+    }
+
+    private void paintSims() {
+        for (int i = 0; i < simBar.getChildCount(); i++) {
+            View child = simBar.getChildAt(i);
+            if (!(child instanceof TextView)) {
+                continue;
+            }
+            TextView chip = (TextView) child;
+            boolean active = i == selectedAccount;
+            chip.setBackground(active
+                    ? Ui.glow(ctx, Ui.alpha(Ui.NEON, 0x1A), Ui.NEON, 12, 1f)
+                    : Ui.round(ctx, 0x00000000, Ui.alpha(Ui.DIM, 0x55), 12));
+            chip.setTextColor(active ? Ui.NEON : Ui.DIM);
+            chip.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        }
+    }
+
+    private String accountLabel(PhoneAccountHandle handle, int index) {
+        try {
+            TelecomManager tm = (TelecomManager) ctx.getSystemService(Context.TELECOM_SERVICE);
+            if (tm != null) {
+                PhoneAccount account = tm.getPhoneAccount(handle);
+                if (account != null && account.getLabel() != null) {
+                    String label = account.getLabel().toString().trim();
+                    if (!label.isEmpty()) {
+                        return label;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "شريحة " + (index + 1);
+    }
+
+    /** The chosen SIM, or null when there is only one line (the system decides). */
+    private PhoneAccountHandle selectedHandle() {
+        if (accounts.size() < 2) {
+            return null;
+        }
+        int i = Math.max(0, Math.min(selectedAccount, accounts.size() - 1));
+        return accounts.get(i);
+    }
+
+    private boolean placeOnSelectedAccount(String number) {
+        PhoneAccountHandle handle = selectedHandle();
+        if (handle == null) {
+            return false;
+        }
+        try {
+            TelecomManager tm = (TelecomManager) ctx.getSystemService(Context.TELECOM_SERVICE);
+            if (tm == null) {
+                return false;
+            }
+            Bundle extras = new Bundle();
+            extras.putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle);
+            tm.placeCall(Uri.parse("tel:" + Uri.encode(number)), extras);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
 
     private boolean allowed(String permission) {
         return ContextCompat.checkSelfPermission(ctx, permission)

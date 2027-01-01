@@ -29,7 +29,9 @@ public class MainActivity extends AppCompatActivity {
     private static final String[] PERMS = {
             Manifest.permission.READ_CALL_LOG,
             Manifest.permission.READ_CONTACTS,
-            Manifest.permission.CALL_PHONE
+            Manifest.permission.CALL_PHONE,
+            // Needed to list the SIMs for the line picker on a dual-SIM phone.
+            Manifest.permission.READ_PHONE_STATE
     };
 
     private FrameLayout content;
