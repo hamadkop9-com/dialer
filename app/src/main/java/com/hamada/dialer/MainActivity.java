@@ -25,6 +25,7 @@ public class MainActivity extends AppCompatActivity {
     private static final int REQ_PERMS = 10;
     private static final int REQ_ROLE = 20;
     private static final int REQ_CONTACTS = 30;
+    private static final int REQ_SMS = 40;
 
     private static final String[] PERMS = {
             Manifest.permission.READ_CALL_LOG,
@@ -39,12 +40,14 @@ public class MainActivity extends AppCompatActivity {
     private KeypadScreen keypad;
     private ContactsScreen contacts;
     private FavoritesScreen favourites;
+    private MessagesScreen messages;
     private TextView[] tabs;
     private View[] tabBars;
     private ImageView starTab;
     private int current = 0;
     private boolean firstResume = true;
     private boolean contactsAsked = false;
+    private boolean smsAsked = false;
     private boolean permRequestPending = false;
 
     @Override
@@ -77,12 +80,13 @@ public class MainActivity extends AppCompatActivity {
         int p = Ui.dp(this, 6);
         bar.setPadding(p, p, p, p);
 
-        tabs = new TextView[3];
-        tabBars = new View[4];
+        tabs = new TextView[4];
+        tabBars = new View[5];
         tabs[0] = tabButton(bar, "السجل", 0);
         tabs[1] = tabButton(bar, "الأرقام", 1);
         tabs[2] = tabButton(bar, "جهات", 2);
-        starTab = tabIcon(bar, Glyphs.STAR, 3);
+        tabs[3] = tabButton(bar, "رسائل", 3);
+        starTab = tabIcon(bar, Glyphs.STAR, 4);
 
         bottom.addView(bar);
         root.addView(bottom);
@@ -92,6 +96,7 @@ public class MainActivity extends AppCompatActivity {
         keypad = new KeypadScreen(this);
         contacts = new ContactsScreen(this);
         favourites = new FavoritesScreen(this);
+        messages = new MessagesScreen(this);
 
         show(0);
         askPerms();
@@ -110,6 +115,8 @@ public class MainActivity extends AppCompatActivity {
             if (current == 0) {
                 logScreen.load();
             } else if (current == 3) {
+                messages.load();
+            } else if (current == 4) {
                 favourites.load();
             }
         }
@@ -147,7 +154,7 @@ public class MainActivity extends AppCompatActivity {
 
         TextView t = new TextView(this);
         t.setText(label);
-        t.setTextSize(14);
+        t.setTextSize(13);
         t.setGravity(Gravity.CENTER);
 
         View underline = new View(this);
@@ -220,6 +227,10 @@ public class MainActivity extends AppCompatActivity {
         } else if (index == 2) {
             v = contacts.getView();
             contacts.load();
+        } else if (index == 3) {
+            v = messages.getView();
+            messages.load();
+            askSms();
         } else {
             v = favourites.getView();
             favourites.load();
@@ -231,7 +242,7 @@ public class MainActivity extends AppCompatActivity {
         for (int i = 0; i < tabBars.length; i++) {
             tabBars[i].setVisibility(i == index ? View.VISIBLE : View.INVISIBLE);
         }
-        starTab.setImageDrawable(Glyphs.make(Glyphs.STAR, index == 3 ? Ui.NEON : Ui.DIM));
+        starTab.setImageDrawable(Glyphs.make(Glyphs.STAR, index == 4 ? Ui.NEON : Ui.DIM));
     }
 
     private void askPerms() {
@@ -243,6 +254,22 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
         }
+    }
+
+    /** READ_SMS + SEND_SMS the first time the messages tab opens. */
+    private void askSms() {
+        if (smsAsked || permRequestPending) {
+            return;
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS)
+                == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        smsAsked = true;
+        permRequestPending = true;
+        ActivityCompat.requestPermissions(this,
+                new String[]{Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS},
+                REQ_SMS);
     }
 
     /** READ_CONTACTS on its own, the first time the search screen opens. */
@@ -267,6 +294,10 @@ public class MainActivity extends AppCompatActivity {
         permRequestPending = false;
         if (requestCode == REQ_PERMS) {
             show(current);
+        } else if (requestCode == REQ_SMS) {
+            if (messages != null) {
+                messages.load();
+            }
         } else if (requestCode == REQ_CONTACTS) {
             // Granted: pull the contacts in. Denied: the search keeps working on
             // the call log alone.
@@ -275,6 +306,15 @@ public class MainActivity extends AppCompatActivity {
                 keypad.refresh();
             }
         }
+    }
+
+    @Override
+    public void onBackPressed() {
+        // Inside a conversation, back returns to the conversation list first.
+        if (current == 3 && messages != null && messages.goBack()) {
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
